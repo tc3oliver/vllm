@@ -6,6 +6,8 @@ import functools
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import os
+
 import torch
 
 from vllm import _cpu_ops as cpu_ops
@@ -477,6 +479,48 @@ def lmhead_skinny_guard_permits(weight: torch.Tensor, n: int) -> bool:
     return False
 
 
+# --- research overlay (Qwen4 on gfx942): wvSplitK for 6-8 rows and a YTILE-1 bf16 tile, through a standalone
+# --- build of vLLM's own wvSplitK kernels (mounted at /wvsk). Off unless VLLM_Q4_SKINNY=1.
+_Q4_SKINNY = os.environ.get("VLLM_Q4_SKINNY") == "1"
+_q4_ext = None
+_q4_seen: set = set()
+
+
+def _q4_skinny(x, weight, bias, n, m, k, cu_count):
+    global _q4_ext
+    if (not _Q4_SKINNY or bias is not None or x.dtype != torch.bfloat16 or not weight.is_contiguous() or k % 8
+            or not (m == 1 or m > 8)):
+        return None
+    lds = 32768  # bf16 elements in 64 KiB LDS on gfx942
+    if n <= 5:
+        if k * n > lds:
+            if os.environ.get("VLLM_Q4_SKINNY_LOG") == "1" and (n, m, k) not in _q4_seen:
+                _q4_seen.add((n, m, k))
+                print(f"Q4SKINNY n={n} m={m} k={k} hipblaslt", flush=True)
+            return torch.nn.functional.linear(x, weight)
+        if not (k >= 2048 and m <= 16384):
+            return None
+        tile = (1, 4 if n <= 4 else 2)
+    elif n <= 8:
+        nmax = 8 if m * k <= (8 << 20) else 6
+        if not (n <= nmax and k * n <= lds and k >= 512):
+            return None
+        tile = (1, 2)
+    else:
+        return None
+    if _q4_ext is None:
+        import sys as _sys
+        _sys.path.insert(0, "/wvsk")
+        import wvsk_sweep as _w
+        _q4_ext = _w
+    if os.environ.get("VLLM_Q4_SKINNY_LOG") == "1" and (n, m, k) not in _q4_seen:
+        _q4_seen.add((n, m, k))
+        print(f"Q4SKINNY n={n} m={m} k={k} tile={tile}", flush=True)
+    x_view = x.reshape(-1, x.size(-1)).contiguous()
+    out = _q4_ext.wvsk(weight, x_view, cu_count, tile[0], tile[1], 0)
+    return out.reshape(*x.shape[:-1], weight.shape[0])
+
+
 def rocm_unquantized_gemm_impl(
     x: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None
 ) -> torch.Tensor:
@@ -580,6 +624,10 @@ def rocm_unquantized_gemm_impl(
         and n == 1
         and k <= 8192
     )
+
+    _q4 = _q4_skinny(x, weight, bias, n, m, k, cu_count)
+    if _q4 is not None:
+        return _q4
 
     if use_wvsplitk:
         # The skinny kernels assume contiguous K elements. A shape-preserving
