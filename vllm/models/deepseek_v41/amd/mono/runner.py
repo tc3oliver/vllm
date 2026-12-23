@@ -27,9 +27,9 @@ from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 from .attention.front import FRONT_POINTS
 from .attention.plan import HEAD_DIM, HIDDEN, KEYS, PLAIN_ROW, Q_RANK, WINDOW, Dims
-from .common.arch import GFX942, k2_ctas
+from .common.arch import GFX942, k2_ctas, k2_grid
 from .common.numa import numa_k
-from .common.plan import BLOCKS, FAST_CTAS
+from .common.plan import BLOCKS, FAST_CTAS, FAST_TPS
 from .layer import (
     DRAFT_ROUTING,
     DUAL_EXTRA,
@@ -72,13 +72,13 @@ UG_GROUPS_AT: dict[int, dict[int, int]] = {
 # a DSpark draft layer's FFN launch beside it, at every width; a target
 # layer's keeps 2, as its MoE regions at 1 do not fit that launch's scratch
 # (`layer.run_ffn`).
-UG_ONE_GROUP_ROWS_942 = 18
+UG_ONE_GROUP_ROWS_942 = {4: 0, 8: 18}
 
 
 def ug_groups_at(tp: int, rows: int) -> int:
     """The target runner's FP4 groups an ug task at step width `rows`."""
     if GFX942:
-        one = k2_ctas(tp) == FAST_CTAS and rows <= UG_ONE_GROUP_ROWS_942
+        one = k2_ctas(tp) == FAST_CTAS and rows <= UG_ONE_GROUP_ROWS_942[tp]
         return 1 if one else UG_GROUPS_DEFAULT
     return UG_GROUPS_AT.get(tp, {}).get(rows, UG_GROUPS_DEFAULT)
 
@@ -286,16 +286,16 @@ class DSV41MonoLayer:
         # a profiling script reads them after a step.
         self.timeline = timeline
         self.tl1 = torch.zeros(BLOCKS, FRONT_POINTS, dtype=torch.int64, device=device)
-        # a record a CTA of K2 (`arch.k2_ctas`)
-        ctas = k2_ctas(tp)
+        # a record a CTA of K2 (`arch.k2_grid`)
+        ctas = k2_grid(tp)
         # K2's grid follows this rank's GPUs (`plan.one_cta_a_cu`: every one
         # it is given an MI300X), and the fast build's attention all-reduce
         # is its own: every rank has it or none. Ranks given the same GPUs
         # agree; this refuses a group whose ranks are given different ones.
-        fast = ctas != BLOCKS
+        fast = k2_ctas(tp) != BLOCKS
         if (
             GFX942
-            and tp == 8
+            and tp in FAST_TPS
             and not (tp_agree(fast, group) or tp_agree(not fast, group))
         ):
             raise MonoUnsupported(
@@ -457,7 +457,7 @@ class DSV41MonoLayer:
         task (its layout's; default the width's). `ctas`: the build's
         (`MonoBuild.ctas`; default K2's)."""
         ug = self.ug_of(tokens) if ug_groups is None else ug_groups
-        ctas = ctas or k2_ctas(self.tp)
+        ctas = ctas or k2_grid(self.tp)
         key = (tokens, tuned, front, ug, ctas)
         buf = self._scratch.get(key)
         if buf is None:

@@ -51,7 +51,7 @@ from .attention.plan import (
     index_qx_bytes,
     on_copy,
 )
-from .common.arch import GFX942, k2_ctas
+from .common.arch import GFX942, k2_ctas, k2_grid
 from .common.mx import clamp_fp8, udiv
 from .common.ops import (
     bf16_pair,
@@ -186,7 +186,7 @@ class MonoBuild:
         if not self.k2:
             object.__setattr__(self, "k2", k2_ctas(self.tp))
         if not self.ctas:
-            object.__setattr__(self, "ctas", BLOCKS if self.ffn else self.k2)
+            object.__setattr__(self, "ctas", BLOCKS if self.ffn else k2_grid(self.tp))
 
     @property
     def fast(self) -> bool:
@@ -244,11 +244,13 @@ class MonoBuild:
         and the FFN launch at TP4 / TP8, for steps of up to `TP4_TUNED_MAX_ROWS`
         rows. Not gfx942's `fast` build: its attention all-reduce's RS and AG
         regions sit where the tag-free ones would (`rsag_shift`). Nor its
-        `quick` one, whose partials go to their owner rank only."""
+        `quick` one, whose partials go to their owner rank only, nor its FFN
+        launch, whose `seam.stage_reduce_slice_sq` polls tagged pairs."""
         return (
             self.tuned_seam
             and not self.fast
             and not self.quick
+            and not (GFX942 and self.ffn)
             and self.tp in TAG_FREE_TPS
             and self.tokens <= TP4_TUNED_MAX_ROWS
         )
@@ -566,7 +568,8 @@ def dense_err_offset(tp: int) -> int:
     `common.sync.dense_poll`)."""
     dense = tp == 4 or has_err_word(tp)
     n = 2 * peer_half_bytes(tp) + (4 * dense_bytes(tp) if dense else 0)
-    return n + (2 * rsag_bytes() if k2_ctas(tp) == FAST_CTAS else 0)
+    fast = tp == 8 and k2_ctas(tp) == FAST_CTAS  # (`attn_rsag`)
+    return n + (2 * rsag_bytes() if fast else 0)
 
 
 def dense_shift(tp: int, ep):

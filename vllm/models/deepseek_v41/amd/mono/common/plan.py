@@ -25,6 +25,7 @@ WAVES = THREADS // 64
 # An MI300X's compute units: K2's CTAs of a gfx942 TP8 build on that GPU
 # (`one_cta_a_cu`), BLOCKS elsewhere
 FAST_CTAS = 304
+FAST_TPS = (4, 8)
 # The GPU that build is for, the one it is measured on, as
 # `current_platform.get_device_name` names it. An MI325X, gfx942 with the
 # same compute units, keeps the BLOCKS kernels.
@@ -33,8 +34,11 @@ FAST_DEVICE = "AMD_Instinct_MI300X"
 
 @functools.cache
 def one_cta_a_cu(tp: int) -> bool:
-    """TP8 with every GPU of this process an MI300X (gfx942, FAST_CTAS
-    compute units): the parts whose TP8 paths launch one CTA a CU. False
+    """TP4 / TP8 with every GPU of this process an MI300X (gfx942, FAST_CTAS
+    compute units): the parts whose TP8 paths launch one CTA a CU
+    (`layer.MonoBuild.fast`), and whose TP4 K2 keeps BLOCKS CTAs
+    (`arch.k2_grid`), a DSpark draft layer's FFN launch beside it taking the
+    tuned seam. False
     with another GPU among them (an MI325X: a TP group that mixes the two
     keeps the 256-CTA kernels on every rank) or one the platform cannot
     name, without a GPU (a compile-only build), and under
@@ -47,7 +51,7 @@ def one_cta_a_cu(tp: int) -> bool:
     from vllm.platforms.interface import get_assigned_physical_gpu_ids
     from vllm.platforms.rocm import get_cdna_version
 
-    if tp != 8 or envs.VLLM_BATCH_INVARIANT or get_cdna_version() != 3:
+    if tp not in FAST_TPS or envs.VLLM_BATCH_INVARIANT or get_cdna_version() != 3:
         return False
     if not torch.accelerator.is_available():
         return False

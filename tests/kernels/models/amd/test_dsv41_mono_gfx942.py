@@ -651,7 +651,8 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
     """A whole layer's K1 and K2 take the fast build (K2 one CTA a CU, on the
     folded copy of w13, its ug tasks of one FP4 group up to 18 rows) only at
     TP8 on an MI300X (304 compute units), and not under VLLM_BATCH_INVARIANT.
-    The FFN launch, TP4 and every other deployment keep the 256-CTA kernels,
+    At TP4 on an MI300X K2 keeps its 256 CTAs and takes one-group ug tasks. The FFN
+    launch and every other deployment keep the 256-CTA kernels,
     the plain copy and main's peer buffer: none of their builds selects a fast
     path, but for the tuned seam of a DSpark draft layer's FFN launch beside a
     fast K2. So does an MI325X, a gfx942 GPU with the same compute units, alone
@@ -692,7 +693,15 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
         monkeypatch.delenv("VLLM_BATCH_INVARIANT", raising=False)
         plan.one_cta_a_cu.cache_clear()
         assert arch.k2_ctas(8) == (plan.FAST_CTAS if fast else plan.BLOCKS)
-        assert arch.k2_ctas(4) == plan.BLOCKS
+        # TP4: one-group ug tasks and the draft's seam, on 256 CTAs
+        assert arch.k2_ctas(4) == (plan.FAST_CTAS if fast else plan.BLOCKS)
+        for rows in (6, 42):
+            wide = MonoBuild(rows, 4, 0)
+            assert (wide.ctas, wide.k2) == (plan.BLOCKS, arch.k2_ctas(4))
+            assert not (wide.fast or wide.back_fast)
+        assert layer.peer_alloc_bytes(4) == 2 * layer.peer_half_bytes(
+            4
+        ) + 4 * layer.dense_bytes(4)
         assert folded(2304 // 8) == fast and not folded(2304 // 4)
         assert peer_regions() == (2 * layer.rsag_bytes() if fast else 0)
         assert selected(MonoBuild(6, 8, 0)) == (fast,) * 4
@@ -701,10 +710,12 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
         # (its tuned seam polls tagged pairs: gfx942's TP8 peer buffer has no
         # tag-free regions)
         assert not draft().dense_seam
-        for off in (MonoBuild(6, 8, 0, ffn=True), MonoBuild(6, 4, 0)):
+        for tp in (4, 8):
+            off = MonoBuild(6, tp, 0, ffn=True)
             assert off.ctas == plan.BLOCKS and not any(selected(off))
+            assert not off.dense_seam
         assert ug_split(8) == ([1, 1, 2, 1] if fast else [2] * 4)
-        assert ug_split(4) == [2] * 4
+        assert ug_split(4) == ([2, 2, 2, 1] if fast else [2] * 4)
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
         plan.one_cta_a_cu.cache_clear()
         assert arch.k2_ctas(8) == plan.BLOCKS

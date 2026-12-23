@@ -1277,7 +1277,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
                 # the f32 2^(code - 120), a positive power of two; a word no
                 # group wrote is 0
                 mids = scratch["mids"]
-                if M <= UG_ONE_GROUP_ROWS_942:
+                if M <= UG_ONE_GROUP_ROWS_942[tp]:
                     real = d.inter_real // 32
                     mids = mids.view(-1, d.inter // 32)
                     assert not (b.fast and bool(mids[:, real:].any())), step
@@ -1318,7 +1318,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         # what tells the fast build's pass from main's kernels'
         b = MonoBuild(6, tp, 2)
         report = dict(
-            build=[b.ctas, b.fast, bool(bases)],
+            build=[b.k2, b.fast, bool(bases)],
             experts=experts,
             steps=found,
             zero={step: names for step, names in zero.items() if names},
@@ -1394,10 +1394,13 @@ def test_mono_decode_942_replays(monkeypatch: pytest.MonkeyPatch, tp: int):
 
 
 @pytest.mark.skipif(not _on_gfx942(), reason="the gfx942 mono kernels")
+@pytest.mark.parametrize("tp", [4, 8])
 @pytest.mark.timeout(3600, method="thread")
-def test_mono_fast_build_matches_main_942(monkeypatch: pytest.MonkeyPatch, tmp_path):
-    """gfx942's fast build (TP8 on an MI300X) gives main's values bit for
-    bit: every output of the whole layer and of the FFN
+def test_mono_fast_build_matches_main_942(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, tp: int
+):
+    """gfx942's fast build (TP8 on an MI300X), and at TP4 the 256-CTA paths
+    with one-group ug tasks and the tuned draft seam, give main's values bit for bit: every output of the whole layer and of the FFN
     launches beside it, the window cache after the step and the values the
     step leaves in the scratch before its roundings (`EXACT_REGIONS`), at the
     step widths of `EXACT_STEPS` on every rank, against the same tree's
@@ -1423,10 +1426,10 @@ def test_mono_fast_build_matches_main_942(monkeypatch: pytest.MonkeyPatch, tmp_p
     of list the ops write, not the served model end to end."""
     from vllm.models.deepseek_v41.amd.mono.common import arch, plan
 
-    if torch.accelerator.device_count() < 8:
-        pytest.skip("needs 8 GPUs")
+    if torch.accelerator.device_count() < tp:
+        pytest.skip(f"needs {tp} GPUs")
     pytest.importorskip("flydsl")
-    if arch.k2_ctas(8) != plan.FAST_CTAS:
+    if arch.k2_ctas(tp) != plan.FAST_CTAS:
         pytest.skip("this GPU takes the 256-CTA kernels: nothing to compare")
     monkeypatch.setenv("DSV41_MONO_EXACT_DIR", str(tmp_path))
     multi_process_parallel(monkeypatch, 1, 1, _mono_exact_942_lists)
@@ -1435,14 +1438,14 @@ def test_mono_fast_build_matches_main_942(monkeypatch: pytest.MonkeyPatch, tmp_p
         ("main", _mono_exact_942_main),
     ):
         (tmp_path / kind).mkdir()
-        multi_process_parallel(monkeypatch, 8, 1, worker)
-    for rank in range(8):
+        multi_process_parallel(monkeypatch, tp, 1, worker)
+    for rank in range(tp):
         fast, main = (
             json.loads((tmp_path / kind / f"rank{rank}.json").read_text())
             for kind in ("fast", "main")
         )
-        # [K2's CTAs, `MonoBuild.fast`, the whole layer's w13 folded]
-        assert fast["build"] == [plan.FAST_CTAS, True, True], fast["build"]
+        # [`MonoBuild.k2`, `MonoBuild.fast`, the whole layer's w13 folded]
+        assert fast["build"] == [plan.FAST_CTAS, tp == 8, tp == 8], fast["build"]
         assert main["build"] == [plan.BLOCKS, False, False], main["build"]
         assert fast["steps"].keys() == main["steps"].keys() and fast["steps"]
         differ = [

@@ -32,3 +32,9 @@ def k2_ctas(tp: int) -> int:
     (`plan.FAST_CTAS`: the fast build, `plan.one_cta_a_cu`,
     `layer.MonoBuild.fast`)."""
     return FAST_CTAS if GFX942 and one_cta_a_cu(tp) else BLOCKS
+
+
+def k2_grid(tp: int) -> int:
+    """The CTAs K2 launches: `k2_ctas`, but BLOCKS at TP4, whose K2 has no
+    paths for the wider grid and ran slower on it."""
+    return k2_ctas(tp) if tp == 8 else BLOCKS

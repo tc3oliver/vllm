@@ -249,8 +249,7 @@ def _capture_plain_experts(
                 raise NotImplementedError(
                     "weight reloads with kernel_config.monokernel_shared_experts"
                 )
-            from vllm.models.deepseek_v41.amd.mono.common.plan import one_cta_a_cu
-            from vllm.models.deepseek_v41.amd.mono.weights942 import moe_copies
+            from vllm.models.deepseek_v41.amd.mono.weights942 import folded, moe_copies
 
             plain = (
                 layer.w13_weight.data,
@@ -259,7 +258,7 @@ def _capture_plain_experts(
                 _scale_bytes(layer.w2_weight_scale.data),
                 _routed_inter_942(),
             )
-            fold = not ffn_only and one_cta_a_cu(get_tensor_model_parallel_world_size())
+            fold = not ffn_only and folded(_routed_inter_942())
             copies = moe_copies(*plain, fold=True) if fold else moe_copies(*plain)
             _keep_copies(layer, copies)
             out = original(layer)
@@ -325,7 +324,7 @@ def _cannot_share(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> str | None
     import inspect
 
     from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import Mxfp4MoeBackend
-    from vllm.models.deepseek_v41.amd.mono.common.plan import one_cta_a_cu
+    from vllm.models.deepseek_v41.amd.mono.weights942 import folded
 
     experts = layer.ffn.experts.routed_experts
     backend = getattr(experts.quant_method, "mxfp4_backend", None)
@@ -337,7 +336,7 @@ def _cannot_share(layer: "DeepseekV4DecoderLayer", ffn_only: bool) -> str | None
         return 'needs an AITER whose moe_gemm_a16w4 takes w_layout="GFX942_TILE_MAJOR"'
     # The TP8 MI300X fast build fold-encodes a whole layer's w13 (#74922);
     # AITER would read those codes as plain weights.
-    if not ffn_only and one_cta_a_cu(get_tensor_model_parallel_world_size()):
+    if not ffn_only and folded(_routed_inter_942()):
         return "cannot read the fold-encoded w13 of the TP8 MI300X fast build"
     return None
 
