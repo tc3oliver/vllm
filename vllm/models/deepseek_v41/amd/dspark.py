@@ -501,7 +501,7 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
         # gfx950: slice the sampled rows instead of gathering where possible
         rows = (
             draft_head.sampled_rows(speculator, num_reqs, head_hidden)
-            if get_cdna_version() == 4
+            if glue.step_glue_on()
             else None
         )
         return fused_markov.sample_sequential(speculator, num_reqs, head_hidden, rows)

@@ -176,18 +176,24 @@ class DeepseekV41RocmModelState(DeepseekV41ModelState):
         return mono_sampler, mono_rejection
 
     def _mono_head_supported(self) -> bool:
+        from vllm.platforms.rocm import get_cdna_version
+
         reason = self._mono_head_unsupported()
-        if reason is not None and step_glue_on():
+        # Said only where the head could run: --monokernel on CDNA4.
+        if reason is not None and step_glue_on() and get_cdna_version() == 4:
             logger.info_once("DSv4.1 mono decode: fused LM head off: %s.", reason)
         return reason is None
 
     def _mono_head_unsupported(self) -> str | None:
         from vllm.platforms import current_platform
+        from vllm.platforms.rocm import get_cdna_version
 
         cfg = self.vllm_config
         spec = cfg.speculative_config
         if not step_glue_on() or not current_platform.is_rocm():
             return "mono step glue is off"
+        if get_cdna_version() != 4:
+            return "the fused LM head runs on CDNA4 only"
         par = cfg.parallel_config
         if par.tensor_parallel_size < 2:
             return "needs TP >= 2"
