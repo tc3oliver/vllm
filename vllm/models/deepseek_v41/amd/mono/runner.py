@@ -72,7 +72,7 @@ UG_GROUPS_AT: dict[int, dict[int, int]] = {
 # a DSpark draft layer's FFN launch beside it, at every width; a target
 # layer's keeps 2, as its MoE regions at 1 do not fit that launch's scratch
 # (`layer.run_ffn`).
-UG_ONE_GROUP_ROWS_942 = {4: 0, 8: 18}
+UG_ONE_GROUP_ROWS_942 = {4: 6, 8: 18}
 
 
 def ug_groups_at(tp: int, rows: int) -> int:

@@ -320,8 +320,8 @@ class MonoBuild:
             and not self.generic
             and not self.plain_fp8_kv
             and self.tp == 4
-            and (self.experts, self.topk, self.ug_groups, self.swa_width)
-            == (EXPERTS, TOPK, 2, WINDOW)
+            and self.ug_groups in (1, 2)
+            and (self.experts, self.topk, self.swa_width) == (EXPERTS, TOPK, WINDOW)
         )
 
 
@@ -388,7 +388,8 @@ def _quick(tp: int, experts: int, topk: int, ug_groups: int) -> bool:
     """`MonoBuild.quick` from the dims a runner's scratch allocation carries (the
     runner passes no build): a gfx942 target layer's scratch takes the tuned
     flags' copies (`attention.plan.back_scratch`'s `fcopy`)."""
-    return GFX942 and tp == 4 and (experts, topk, ug_groups) == (EXPERTS, TOPK, 2)
+    target = (experts, topk) == (EXPERTS, TOPK) and ug_groups in (1, 2)
+    return GFX942 and tp == 4 and target
 
 
 def _back_key(key: MonoBuild):

@@ -715,7 +715,7 @@ def test_fast_build_needs_304_cus_and_no_batch_invariance(monkeypatch):
             assert off.ctas == plan.BLOCKS and not any(selected(off))
             assert not off.dense_seam
         assert ug_split(8) == ([1, 1, 2, 1] if fast else [2] * 4)
-        assert ug_split(4) == ([2, 2, 2, 1] if fast else [2] * 4)
+        assert ug_split(4) == ([1, 2, 2, 1] if fast else [2] * 4)
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
         plan.one_cta_a_cu.cache_clear()
         assert arch.k2_ctas(8) == plan.BLOCKS

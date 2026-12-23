@@ -1988,7 +1988,7 @@ def test_mono_build_quick_gating_and_k1_tasks(monkeypatch):
     assert not layer.MonoBuild(tokens=24, tp=4, ratio=0, generic=True).quick
     assert not layer.MonoBuild(tokens=24, tp=4, ratio=0, plain_fp8_kv=True).quick
     assert not layer.MonoBuild(tokens=24, tp=4, ratio=0, experts=128, topk=3).quick
-    assert not layer.MonoBuild(tokens=24, tp=4, ratio=0, ug_groups=1).quick
+    assert layer.MonoBuild(tokens=6, tp=4, ratio=0, ug_groups=1).quick
     assert not layer.MonoBuild(tokens=24, tp=4, ratio=0, swa_width=192).quick
 
     for s in (1, 6, 12, 18, 24, 36, 42, 48):
