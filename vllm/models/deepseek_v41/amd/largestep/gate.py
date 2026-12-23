@@ -9,7 +9,7 @@ VLLM_BATCH_INVARIANT is off, and
 the layer has the shapes the kernels are built for (`largestep.shapes`: 384
 experts, top 6, hidden 5120). The block then
 takes the decode steps the mono decode layer is too small for
-(`largestep.moe.MIN_ROWS` to `MAX_ROWS` rows)."""
+(`largestep.moe.min_rows` to `MAX_ROWS` rows)."""
 
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
@@ -27,7 +27,7 @@ def build(layer):
         return None
     import vllm.envs as envs
 
-    # The block quantizes activations to MXFP8 for steps of 43 to 256 rows
+    # The block quantizes activations to MXFP8 for steps of up to 256 rows
     # only, so a request's numerics would depend on the batch it lands in.
     if envs.VLLM_BATCH_INVARIANT:
         return None
@@ -63,7 +63,7 @@ def build(layer):
     hook = lsmoe.LargeStepHook(layer, ffn, tp, layer.attn_norm.weight.device)
     logger.info_once(
         "DSv4.1 gfx942 large-step MoE on (decode steps of %d to %d rows)",
-        lsmoe.MIN_ROWS,
+        lsmoe.min_rows(),
         lsmoe.MAX_ROWS,
     )
     return hook

@@ -15,8 +15,9 @@ import weakref
 
 import torch
 
+from vllm.models.deepseek_v41.amd import mono_decode
 from vllm.models.deepseek_v41.amd.mono.stages.dims import MOE_INTER
-from vllm.models.deepseek_v41.amd.mono_decode import MAX_ROWS_GFX942, MonoDecodeLayer
+from vllm.models.deepseek_v41.amd.mono_decode import MonoDecodeLayer
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 from .moe_down import build_moe_down
@@ -26,9 +27,11 @@ from .moe_ug import build_moe_ug
 from .moe_xq import build_quant_x
 from .shapes import EXPERTS, GROUP, HIDDEN, TOPK
 
-# The steps the block takes: smaller ones run the mono decode layer, larger
-# ones vLLM's MoE.
-MIN_ROWS = MAX_ROWS_GFX942 + 1
+
+def min_rows() -> int:
+    """The smallest step the block takes: smaller ones run the mono decode
+    layer, larger ones (past MAX_ROWS) vLLM's MoE."""
+    return mono_decode._max_rows() + 1
 
 
 class _Scratch:
@@ -134,7 +137,7 @@ class LargeStepMoE:
 class LargeStepHook:
     """`DeepseekV4MoE.largestep`: decides per call and runs the block.
 
-    It takes decode-only steps of MIN_ROWS to MAX_ROWS rows, the same check
+    It takes decode-only steps of min_rows() to MAX_ROWS rows, the same check
     as the mono decode layer (`MonoDecodeLayer.decode_step`). Prefill chunks
     and mixed batches of that size take the original path.
 
@@ -154,7 +157,7 @@ class LargeStepHook:
         # The quantization kernels read x as bf16 bits.
         if x.dtype != torch.bfloat16:
             return False
-        if x.dim() != 2 or not MIN_ROWS <= x.shape[0] <= MAX_ROWS:
+        if x.dim() != 2 or not min_rows() <= x.shape[0] <= MAX_ROWS:
             return False
         layer = self._layer()
         if layer is None:

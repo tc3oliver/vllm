@@ -67,6 +67,8 @@ EXACT_STEPS = (
     (1, 1, 2), (2, 1, 2), (1, 5, 2), (1, 6, 0), (1, 6, 1), (1, 6, 2), (7, 1, 2),
     (2, 5, 2), (2, 6, 2), (13, 1, 2), (3, 6, 2), (4, 6, 2), (5, 5, 2), (7, 6, 2),
 )  # fmt: skip
+# and at TP4, where a step may have 48 rows
+EXACT_STEPS_TP4 = ((8, 6, 0), (8, 6, 1), (8, 6, 2))
 EXACT_INPUTS = int(os.environ.get("DSV41_MONO_EXACT_INPUTS", "4"))
 # More steps of that test, on key lists that the indexer's selection ops wrote
 # (`_key_lists`), as (compress ratio, requests, tokens a request, each
@@ -1156,7 +1158,14 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         return x, res, post, comb.to(device), pre
 
     def launch(
-        ws, s, ins, part, bufs=(None, None, None), whole=True, ffn=True, select=None,
+        ws,
+        s,
+        ins,
+        part,
+        bufs=(None, None, None),
+        whole=True,
+        ffn=True,
+        select=None,
         run=runner,
     ):
         """One step's launches as the model orders them: (`whole`) the whole
@@ -1239,6 +1248,8 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         found, zero, experts = {}, {}, 0
         key_lists = torch.load(os.path.join(os.path.dirname(digests), "lists.pt"))
         steps = [(ratio, R, T, None, None, "") for R, T, ratio in EXACT_STEPS]
+        if tp == 4:
+            steps += [(ratio, R, T, None, None, "") for R, T, ratio in EXACT_STEPS_TP4]
         steps += [
             (ratio, R, T, ctx, lists, f", {ops} keys at {list(ctx)}")
             for (ratio, R, T, ctx, ops), lists in zip(EXACT_KEY_STEPS, key_lists)
@@ -1328,7 +1339,10 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         return
 
     steps = []  # each case's launches, on fixed buffers, for the replay stress
-    for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 7, 6), (1, 1, 1), (2, 2, 6)):
+    cases = [(1, 1, 6), (0, 8, 1), (2, 7, 6), (1, 1, 1), (2, 2, 6)]
+    if tp == 4:  # 48 rows, the most that the TP4 kernels take
+        cases += [(0, 8, 6), (1, 8, 6), (2, 8, 6)]
+    for ratio, R, T in cases:
         s, ws = layers(ratio, R, T)
         M = s["M"]
         ins = inputs(M)
@@ -1372,7 +1386,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
             )
         )
 
-    # the hand-off protocol: the three step widths alternating in one graph,
+    # the hand-off protocol: the step widths alternating in one graph,
     # each a K2 and two FFN launches on one peer buffer (a fast build's K2
     # keeps its RS and AG regions past the halves, `layer.peer_alloc_bytes`)
     _replay_skewed(steps, rank, tp)

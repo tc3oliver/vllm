@@ -1009,8 +1009,8 @@ def test_opt_in_outside_the_kernels_moe_raises(monkeypatch, case, match):
 
 @pytest.mark.parametrize("rows, runs", [(md.MAX_ROWS_GFX942, True), (48, False)])
 def test_gfx942_decode_steps_of_up_to_42_rows(run, rows, runs):
-    """On gfx942 the kernels take steps of up to MAX_ROWS_GFX942 rows. A step of
-    48 rows, which gfx950 takes, runs vLLM's path there."""
+    """On gfx942 at TP8 the kernels take steps of up to MAX_ROWS_GFX942 rows. A
+    step of 48 rows, which gfx950 takes, runs vLLM's path there."""
     swa = _swa(num_decode_tokens=rows)
     comp = SimpleNamespace(block_size=128, block_table=None)
     out, calls = run(

@@ -20,8 +20,8 @@ the layer as before; the paths share every tensor at the layer boundary, so they
 interleave freely.
 
 On CDNA3 (gfx942) the kernels compute the same layer on their own copies of
-the weights (`mono/weights942.py`), at TP 4 and on steps of up to
-`MAX_ROWS_GFX942` rows. An index source's keys are written by
+the weights (`mono/weights942.py`), on steps of up to `MAX_ROWS_GFX942_TP4`
+(TP 4) or `MAX_ROWS_GFX942` (TP 8) rows. An index source's keys are written by
 `mono/keylist.py` between vLLM's indexer and K2 there, and the DSpark draft
 layers also take the FFN launch, built for the draft's routing.
 
@@ -62,13 +62,14 @@ PLAIN_ROW = 512  # a plain fp8 KV row (fp8_e4m3): 512 e4m3, one per-tensor scale
 SWA_WIDTH = 128  # a causal decode token's window slots
 MAX_ROWS = 48  # the kernels' step rows at most: 8 requests x (1 + 5 DSpark drafts)
 # A gfx942 workgroup has 64 KB of LDS, not 160 KB as on gfx950. Its kernels
-# take a step's tokens 6 at a time (``mono.stages.gemv.TILE``), and at TP 4 they
-# take up to 42 rows, 7 requests with 5 DSpark drafts each. With 5 drafts vLLM
-# captures FULL CUDA graphs of 6, 12, 18, 24, 36 and 42 rows, so a step of 5
-# requests runs padded to 36 rows. At 48 rows the shared expert has 8 token
-# tiles of 36 tasks each, 288 units, and the MoE runs one unit a CTA on 256
-# CTAs. A larger step runs vLLM's path.
+# take a step's tokens 6 at a time (``mono.stages.gemv.TILE``). With 5 drafts
+# vLLM captures FULL CUDA graphs of 6, 12, 18, 24, 36 and 42 rows, so a step of 5
+# requests runs padded to 36 rows. At TP 4 they take up to 48 rows, 8 requests
+# with 5 DSpark drafts each: K2 then uses 65,376 of the 65,536 bytes of LDS, and
+# its FFN seam all 256 CTAs. At TP 8 they take up to 42 rows. A larger step runs
+# vLLM's path.
 MAX_ROWS_GFX942 = 42
+MAX_ROWS_GFX942_TP4 = 48
 # FP4 groups of an ug task: the draft's 128-expert unions are small
 DRAFT_UG_GROUPS = 1
 # The kernels' ISA: CDNA4 (gfx950) scaled MFMA and MX formats, or CDNA3
@@ -228,7 +229,10 @@ def _on_gfx942() -> bool:
 
 @functools.cache
 def _max_rows() -> int:
-    return MAX_ROWS_GFX942 if _on_gfx942() else MAX_ROWS
+    if not _on_gfx942():
+        return MAX_ROWS
+    tp4 = get_tensor_model_parallel_world_size() == 4
+    return MAX_ROWS_GFX942_TP4 if tp4 else MAX_ROWS_GFX942
 
 
 def _capture_plain_experts(

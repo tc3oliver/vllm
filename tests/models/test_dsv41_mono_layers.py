@@ -89,7 +89,7 @@ def _arch() -> str:
 
 # The (tensor parallel size, decode rows) cases of each GPU. The gfx942 kernels
 # build for TP4 and TP8. 8 rows are two GEMV passes of 6 rows there, the second
-# one padded, and 42 rows are the most that they take. Steps of 48 and 96 rows
+# one padded, and 48 (TP4) or 42 rows (TP8) are the most that they take. Larger steps
 # run the large-step MoE block (`largestep`) under --monokernel.
 CASES = {
     "cdna4": [(2, 8), (4, 8), (8, 8), (8, 28)],
@@ -939,13 +939,14 @@ def test_mono_decode_matches_the_model(
 
     # both layer kinds took the mono path on every rank, at every decode step,
     # and on gfx942 from the weight copies made at load. A gfx942 step of more
-    # than 42 rows takes vLLM's attention and the large-step MoE block instead,
+    # than 48 (TP4) or 42 rows (TP8) takes vLLM's attention and the large-step MoE block instead,
     # in every layer at every decode step.
     launches = len(WHOLE + FFN)  # one launch (pair) a layer a step
     copies = arch == "gfx942"
-    from vllm.models.deepseek_v41.amd.largestep.moe import MIN_ROWS
+    from vllm.models.deepseek_v41.amd import mono_decode as md
 
-    large = arch == "gfx942" and rows >= MIN_ROWS
+    limit = md.MAX_ROWS_GFX942_TP4 if tp == 4 else md.MAX_ROWS_GFX942
+    large = arch == "gfx942" and rows > limit
     for rank in probe_on:
         assert rank["layers"] == {
             i: ["whole" if i in WHOLE else "ffn", True, copies] for i in WHOLE + FFN
@@ -1104,8 +1105,8 @@ LOGPROB_TOL = 0.3
 @pytest.mark.parametrize(
     ("tp", "rows", "graph"),
     [
-        pytest.param(4, 45, 48, id="TP4-45req-padded-to-48"),
-        pytest.param(4, 50, 56, id="TP4-50req-padded-to-56"),
+        pytest.param(4, 100, 104, id="TP4-100req-padded-to-104"),
+        pytest.param(4, 106, 112, id="TP4-106req-padded-to-112"),
         pytest.param(8, 45, 48, id="TP8-45req-padded-to-48"),
     ],
 )
