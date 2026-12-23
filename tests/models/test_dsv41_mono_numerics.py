@@ -1136,6 +1136,9 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
     w13, w13_s, w2, w2_s, *bases = e.mono942  # bases: of a folded w13
     (sgu, sgu_s), (sw2, sw2_s) = sh.gate_up_proj.mono942, sh.down_proj.mono942
     runner = DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device)
+    # the reference of the tuned builds: at TP4 the tuned K1 and FFN seam must
+    # match the generic builds bit for bit
+    generic = DSV41MonoLayer(tp, rank, get_tp_group().cpu_group, device, generic=True)
 
     def inputs(M: int, seed: int = 11):
         """The layer's inputs at the attention seam, the same on every rank:
@@ -1153,7 +1156,8 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         return x, res, post, comb.to(device), pre
 
     def launch(
-        ws, s, ins, part, bufs=(None, None, None), whole=True, ffn=True, select=None
+        ws, s, ins, part, bufs=(None, None, None), whole=True, ffn=True, select=None,
+        run=runner,
     ):
         """One step's launches as the model orders them: (`whole`) the whole
         layer (K1 + K2; `select`: as an index source), then (`ffn`) the FFN
@@ -1164,15 +1168,15 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         x, res, post, comb, pre = ins
         outs = []
         if whole:
-            outs += runner.forward(
+            outs += run.forward(
                 mw, x, res, post, comb, pre, s["positions"], s["slot_mapping"],
                 s["swa_cache"], s["swa_indices"], s["swa_lens"], s["token_to_req"],
                 topk_indices=s["topk"], comp_cache=s["comp_cache"],
                 comp_block_table=s["comp_block_table"], outs=bufs[0], select=select,
             )  # fmt: skip
         if ffn:
-            outs += runner.ffn(fw, part, res, post, comb, pre, outs=bufs[1])
-            outs += runner.ffn(
+            outs += run.ffn(fw, part, res, post, comb, pre, outs=bufs[1])
+            outs += run.ffn(
                 dw, part, res, post, comb, pre, outs=bufs[2], topk=DRAFT_ROUTING[1]
             )
         return outs
@@ -1324,7 +1328,7 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
         return
 
     steps = []  # each case's launches, on fixed buffers, for the replay stress
-    for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 7, 6)):
+    for ratio, R, T in ((1, 1, 6), (0, 8, 1), (2, 7, 6), (1, 1, 1), (2, 2, 6)):
         s, ws = layers(ratio, R, T)
         M = s["M"]
         ins = inputs(M)
@@ -1340,6 +1344,11 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
             if not bool(t.isfinite().all())
         ]
         assert not nonfinite, f"{tag}: rows that are not finite, by output: {nonfinite}"
+        if tp == 4 and runner.build(M, ratio).tuned_front:
+            want = launch(ws, s, ins, part, run=generic)
+            for i, (t, w) in enumerate(zip(outs, want)):
+                assert torch.equal(t, w), f"{tag}: output {i} differs from generic"
+            print(f"rank {rank} {tag}: tuned equals generic, {len(outs)} outputs")
 
         if M == 8:
             # The second GEMV pass holds rows 6 and 7 and four padding rows.
