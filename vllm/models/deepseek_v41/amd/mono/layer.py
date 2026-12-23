@@ -42,6 +42,7 @@ from .attention.plan import (
     COPIES,
     HIDDEN,
     Q_RANK,
+    TILE,
     WINDOW,
     Dims,
     back_scratch,
@@ -260,7 +261,9 @@ class MonoBuild:
         if self.generic:
             return False
         if GFX942:
-            return self.fast and not self.plain_fp8_kv
+            # TP4 (PR 71183): steps of at most two of gfx942's token tiles
+            narrow = self.tp == 4 and self.tokens <= 2 * TILE
+            return (self.fast or narrow) and not self.plain_fp8_kv
         return get_cdna_version() == 4 and self.tp in (4, 8)
 
     @property
