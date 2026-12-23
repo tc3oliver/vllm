@@ -1344,7 +1344,8 @@ def _replay_942(rank: int, tp: int, device, digests: str | None = None) -> None:
             if not bool(t.isfinite().all())
         ]
         assert not nonfinite, f"{tag}: rows that are not finite, by output: {nonfinite}"
-        if tp == 4 and runner.build(M, ratio).tuned_front:
+        build = runner.build(M, ratio)
+        if build.quick or (tp == 4 and build.tuned_front):
             want = launch(ws, s, ins, part, run=generic)
             for i, (t, w) in enumerate(zip(outs, want)):
                 assert torch.equal(t, w), f"{tag}: output {i} differs from generic"
