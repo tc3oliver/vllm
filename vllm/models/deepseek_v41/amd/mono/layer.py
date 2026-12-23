@@ -296,6 +296,19 @@ class MonoBuild:
         return self.fast and self.tuned_front
 
     @property
+    def route_par(self) -> bool:
+        """gfx942's TP4 target K2 on an MI300X at one token tile: the sq
+        seam's route stage and route table (`moe.stage_route_fast`,
+        `moe.route_table_one`), on the generic logits."""
+        return (
+            GFX942
+            and self.tp == 4
+            and self.k2 == FAST_CTAS
+            and not (self.ffn or self.generic)
+            and self.tokens <= moe.TILE
+        )
+
+    @property
     def quick(self) -> bool:
         """gfx942's TP4 target builds take the arch-independent parts of
         the tuned paths: the fused seam reduce / slice (per-tile mixes, so the
@@ -1614,6 +1627,9 @@ def run_ffn(
         cb["norm_w"] = a["ffn_w"]
         # (``_ffn_sq``: no owners, its logits in ``LOGIT``)
         cb["rs_owners"] = seam.RS_TASKS // tp if k2sq else 0
+        cb["route_par"] = True
+        cb["route_fast"] = True
+    elif const_expr(key.route_par):
         cb["route_par"] = True
         cb["route_fast"] = True
     cb["early_bias"] = key.tuned_seam or key.quick
