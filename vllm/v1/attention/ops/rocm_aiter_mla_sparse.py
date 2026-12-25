@@ -4439,11 +4439,15 @@ def _decode_num_splits(
 def _decode_gfx942_unpacked_num_splits(num_queries: int, heads_blocks: int) -> int:
     """Pick split-K count for unpacked (16-head) gfx942 sparse-MLA decode.
 
-    Targets ~576 CTAs (~1.9 CTAs/CU on 304-CU MI300X/MI325X), clamped to [1, 8]
-    (e.g. 8/6/4/3 splits at 72/96/144/192 query rows).
+    The most splits, up to 8, that fit two workgroups on each of the 304 CUs of
+    an MI300X/MI325X (e.g. 8/6/4/3/2 splits at 72/96/128/192/256 query rows): one
+    workgroup more starts a third wave. Batches above one workgroup per CU take
+    several waves anyway and target ~1152 workgroups.
     """
     base = max(1, num_queries * heads_blocks)
-    return max(1, min(8, int(576.0 / base + 0.5)))
+    if base <= 304:
+        return min(8, 608 // base)
+    return max(1, int(1152.0 / base + 0.5))
 
 
 def _decode_gfx950_num_splits(
