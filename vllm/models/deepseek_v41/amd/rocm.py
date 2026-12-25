@@ -54,7 +54,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
     DeepseekV41SparseSWAMetadataBuilder,
 )
 from vllm.platforms import current_platform
-from vllm.platforms.rocm import _ON_GFX950, on_gfx1250
+from vllm.platforms.rocm import _ON_GFX942, _ON_GFX950, on_gfx1250
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import execute_in_parallel
 from vllm.v1.attention.backend import (
@@ -97,7 +97,7 @@ def _trust_dsv4_extra_cache_nan_free(
     has_extra_cache: bool,
 ) -> bool:
     return (
-        _ON_GFX950
+        (_ON_GFX942 or _ON_GFX950)
         and kv_cache_dtype == "fp8_ds_mla"
         and not has_foreign_kv_writer
         and has_extra_cache

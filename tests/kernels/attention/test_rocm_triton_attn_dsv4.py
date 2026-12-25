@@ -1243,7 +1243,7 @@ def test_sparse_attn_decode_ragged_kernel() -> None:
     torch.testing.assert_close(actual, expected, atol=2e-2, rtol=2e-2)
 
 
-@requires_gfx950
+@requires_split_decode_arch
 @torch.inference_mode()
 def test_sparse_attn_decode_scrubs_untrusted_cache_by_default() -> None:
     from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
@@ -1275,6 +1275,50 @@ def test_sparse_attn_decode_scrubs_untrusted_cache_by_default() -> None:
 
     assert not torch.isnan(actual).any()
     assert torch.equal(actual, torch.zeros_like(actual))
+
+
+@requires_split_decode_arch
+@pytest.mark.parametrize("nan_free", [False, True])
+@torch.inference_mode()
+def test_sparse_attn_decode_reads_every_fp8_value(nan_free: bool) -> None:
+    """A query that sees one row and no sink returns that row, bit for bit."""
+    from vllm.v1.attention.ops import rocm_aiter_mla_sparse as mod
+
+    device = torch.device("cuda")
+    rows = 16
+    generator = torch.Generator(device).manual_seed(3)
+    values = torch.arange(rows * NOPE_HEAD_DIM, device=device) % 256
+    data = values.to(torch.uint8).view(rows, NOPE_HEAD_DIM)
+    if nan_free:
+        data = torch.where((data & 0x7F) == 0x7F, 0, data)
+    rope = torch.randn(rows, ROPE_HEAD_DIM, device=device, generator=generator)
+    rope = rope.bfloat16()
+    if not nan_free:
+        rope[:, ::7] = float("nan")
+    scales = torch.randint(
+        100, 140, (rows, 8), dtype=torch.uint8, device=device, generator=generator
+    )
+    cache = torch.cat((data, rope.view(torch.uint8)), dim=1).flatten()
+    cache = torch.cat((cache, scales.flatten())).view(1, rows, 584)
+
+    actual = mod._rocm_sparse_attn_decode_ragged_triton(
+        q=torch.zeros(rows, 3, HEAD_DIM, dtype=torch.bfloat16, device=device),
+        main_cache=torch.zeros(1, 1, 584, dtype=torch.uint8, device=device),
+        main_indices=torch.empty(0, dtype=torch.int32, device=device),
+        main_indptr=torch.zeros(rows + 1, dtype=torch.int32, device=device),
+        scale=1.0,
+        attn_sink=None,
+        nope_head_dim=NOPE_HEAD_DIM,
+        rope_head_dim=ROPE_HEAD_DIM,
+        extra_cache=cache,
+        extra_indices=torch.arange(rows, dtype=torch.int32, device=device),
+        extra_indptr=torch.arange(rows + 1, dtype=torch.int32, device=device),
+        extra_cache_nan_free=nan_free,
+    )
+    nope = data.view(torch.float8_e4m3fn).float()
+    nope *= torch.exp2(scales[:, :7].float() - 127).repeat_interleave(64, dim=1)
+    expected = torch.cat((nope.bfloat16(), rope), dim=1).nan_to_num(nan=0.0)
+    assert torch.equal(actual, expected[:, None].expand_as(actual))
 
 
 @pytest.mark.parametrize("on_gfx950", [False, True])

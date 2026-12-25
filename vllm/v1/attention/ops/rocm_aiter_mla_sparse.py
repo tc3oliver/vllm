@@ -3319,6 +3319,123 @@ def _sparse_attn_decode_ragged_kernel(
 
 
 @triton.jit
+def _load_fp8_ds_mla_rows(
+    cache_ptr,
+    slot,
+    valid,
+    cache_stride0,
+    block_size,
+    BLOCK_K: tl.constexpr,
+    IS_FNUZ: tl.constexpr,
+    NAN_FREE: tl.constexpr,
+):
+    """Decode KV rows to one [BLOCK_K, 512] bf16 tile, NoPE then RoPE.
+
+    Works on 32-bit words of two lanes: gfx942 spends most of this kernel on
+    vector ALU, not on the dot products. FP8 bits moved into FP16 are the value
+    times 2**-8 (FNUZ: 2**-7), subnormals included, and the scaled value fits
+    bf16 exactly, so the high half of the fp32 product is the result.
+    """
+    slot = tl.where(valid, slot, 0)
+    block_ptr = cache_ptr + (slot // block_size).to(tl.int64) * cache_stride0
+    pos = slot % block_size
+    data_ptr = block_ptr + pos * 576
+    scale_ptr = block_ptr + block_size * 576 + pos * 8
+
+    word = tl.arange(0, 256)
+    is_nope = word < 224
+    x = tl.load(
+        data_ptr.to(tl.pointer_type(tl.int16))[:, None] + word[None, :],
+        mask=valid[:, None] & is_nope[None, :],
+        other=0,
+    ).to(tl.int32)
+    encoded_scales = tl.load(
+        scale_ptr[:, None] + tl.arange(0, 8)[None, :],
+        mask=valid[:, None],
+        other=127,
+    )
+    scales = tl.exp2(encoded_scales.to(tl.float32) - (120.0 if IS_FNUZ else 119.0))
+    scales = tl.broadcast_to(scales[:, :, None], (BLOCK_K, 8, 32))
+    scales = tl.reshape(scales, (BLOCK_K, 256))
+
+    x = x & 0xFFFF  # drop the sign extension
+    x = (x | (x << 8)) & 0x00FF00FF
+    if not (NAN_FREE or IS_FNUZ):  # The FNUZ NaN byte 0x80 already decodes to -0.
+        nan = (((x & 0x007F007F) + 0x00010001) >> 7) & 0x00010001
+        x = x & ~(nan * 0xFF)
+    x = ((x & 0x007F007F) << 7) | ((x & 0x00800080) << 8)
+    lo = (x & 0xFFFF).to(tl.int16).to(tl.float16, bitcast=True)
+    hi = (x >> 16).to(tl.int16).to(tl.float16, bitcast=True)
+    lo = (lo.to(tl.float32) * scales).to(tl.int32, bitcast=True)
+    hi = (hi.to(tl.float32) * scales).to(tl.int32, bitcast=True)
+    nope = ((lo >> 16) & 0xFFFF) | (hi & -65536)
+
+    rope = tl.load(
+        (data_ptr + 448).to(tl.pointer_type(tl.int32))[:, None] + (word[None, :] - 224),
+        mask=valid[:, None] & ~is_nope[None, :],
+        other=0,
+    )
+    if not NAN_FREE:  # A bf16 NaN has a magnitude above 0x7F80.
+        nan = (((rope & 0x7FFF7FFF) + 0x007F007F) >> 15) & 0x00010001
+        rope = rope & ~(nan * 0xFFFF)
+
+    rows = tl.where(is_nope[None, :], nope, rope)
+    rows = tl.join((rows & 0xFFFF).to(tl.int16), (rows >> 16).to(tl.int16))
+    return tl.reshape(rows, (BLOCK_K, 512)).to(tl.bfloat16, bitcast=True)
+
+
+@triton.jit
+def _sparse_attn_decode_partial_segment(
+    q,
+    cache_ptr,
+    indices_ptr,
+    indptr_ptr,
+    query_idx,
+    split_id,
+    cache_stride0,
+    num_rows,
+    block_size,
+    scale,
+    m_i,
+    l_i,
+    acc,
+    BLOCK_K: tl.constexpr,
+    NUM_SPLITS: tl.constexpr,
+    IS_FNUZ: tl.constexpr,
+    NAN_FREE: tl.constexpr,
+):
+    """Fold one split of a query's rows in one cache into the softmax state."""
+    start = tl.load(indptr_ptr + query_idx)
+    end = tl.load(indptr_ptr + query_idx + 1)
+    chunk = (end - start + NUM_SPLITS - 1) // NUM_SPLITS
+    lo = start + split_id * chunk
+    hi = tl.minimum(lo + chunk, end)
+    for k_start in tl.range(lo, hi, BLOCK_K):
+        k_pos = k_start + tl.arange(0, BLOCK_K)
+        slot = tl.load(indices_ptr + k_pos, mask=k_pos < hi, other=-1)
+        valid = (slot >= 0) & (slot < num_rows)
+        kv = _load_fp8_ds_mla_rows(
+            cache_ptr,
+            slot,
+            valid,
+            cache_stride0,
+            block_size,
+            BLOCK_K,
+            IS_FNUZ,
+            NAN_FREE,
+        )
+        scores = tl.dot(q, tl.trans(kv)) * scale
+        scores = tl.where(valid[None, :], scores, -3.4028234663852886e38)
+        m_new = tl.maximum(m_i, tl.max(scores, axis=1))
+        alpha = tl.exp(m_i - m_new)
+        p = tl.where(valid[None, :], tl.exp(scores - m_new[:, None]), 0.0)
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(tl.bfloat16), kv)
+        m_i = m_new
+    return m_i, l_i, acc
+
+
+@triton.jit
 def _sparse_attn_decode_partial_kernel(
     q_ptr,
     main_cache_ptr,
@@ -3334,11 +3451,6 @@ def _sparse_attn_decode_partial_kernel(
     q_stride1,
     main_cache_stride0,
     extra_cache_stride0,
-    pm_stride0,
-    pm_stride_s,
-    pa_stride0,
-    pa_stride_s,
-    pa_stride_h,
     main_num_rows,
     extra_num_rows,
     main_block_size,
@@ -3346,238 +3458,76 @@ def _sparse_attn_decode_partial_kernel(
     scale,
     num_heads,
     HAS_EXTRA: tl.constexpr,
-    NOPE_DIM: tl.constexpr,
-    NOPE_BLOCK: tl.constexpr,
-    ROPE_DIM: tl.constexpr,
-    # `main_cache` is the SWA K-cache (written by the C++ encoder, FNUZ on
-    # gfx942 / OCP on gfx950). `extra_cache` is the compressed K-cache
-    # (Triton encoder, OCP on every platform). Reading both with the same
-    # `IS_FNUZ` would decode one of them with the wrong FNUZ/OCP scale ratio.
     IS_FNUZ_MAIN: tl.constexpr,
-    IS_FNUZ_EXTRA: tl.constexpr,
+    EXTRA_CACHE_NAN_FREE: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_K: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
-    NUM_STAGES: tl.constexpr,
 ):
     query_idx = tl.program_id(0)
     split_id = tl.program_id(1)
-    pid_h = tl.program_id(2)
-
-    head_offsets = pid_h * BLOCK_H + tl.arange(0, BLOCK_H)
+    head_offsets = tl.program_id(2) * BLOCK_H + tl.arange(0, BLOCK_H)
     head_mask = head_offsets < num_heads
-    nope_offsets = tl.arange(0, NOPE_BLOCK)
-    nope_mask = nope_offsets < NOPE_DIM
-    rope_offsets = tl.arange(0, ROPE_DIM)
+    dim_offsets = tl.arange(0, 512)
 
-    q_row_ptr = q_ptr + query_idx * q_stride0 + head_offsets[:, None] * q_stride1
-    q_nope = tl.load(
-        q_row_ptr + nope_offsets[None, :],
-        mask=head_mask[:, None] & nope_mask[None, :],
-        other=0.0,
-    )
-    q_rope = tl.load(
-        q_row_ptr + NOPE_DIM + rope_offsets[None, :],
+    q = tl.load(
+        q_ptr
+        + query_idx * q_stride0
+        + head_offsets[:, None] * q_stride1
+        + dim_offsets[None, :],
         mask=head_mask[:, None],
         other=0.0,
     )
-
-    neg_large = -3.4028234663852886e38
-    m_i = tl.full((BLOCK_H,), neg_large, dtype=tl.float32)
+    m_i = tl.full((BLOCK_H,), -3.4028234663852886e38, dtype=tl.float32)
     l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    acc_nope = tl.zeros((BLOCK_H, NOPE_BLOCK), dtype=tl.float32)
-    acc_rope = tl.zeros((BLOCK_H, ROPE_DIM), dtype=tl.float32)
-    k_offsets = tl.arange(0, BLOCK_K)
-
-    zero_nope = tl.zeros((BLOCK_K, NOPE_BLOCK), dtype=tl.bfloat16)
-    zero_rope = tl.zeros((BLOCK_K, ROPE_DIM), dtype=tl.bfloat16)
-
-    # Each split processes a contiguous slice of this query's main (SWA) and
-    # extra (topk) segments. Slices are handled independently so a block never
-    # straddles the main/extra boundary.
-    main_start = tl.load(main_indptr_ptr + query_idx)
-    main_end = tl.load(main_indptr_ptr + query_idx + 1)
-    main_len = main_end - main_start
-    main_chunk = (main_len + NUM_SPLITS - 1) // NUM_SPLITS
-    main_lo = split_id * main_chunk
-    main_hi = tl.minimum(main_lo + main_chunk, main_len)
-
-    for k_start in tl.range(main_lo, main_hi, BLOCK_K, num_stages=NUM_STAGES):
-        k_pos = k_start + k_offsets
-        in_range = k_pos < main_hi
-        slot = tl.load(main_indices_ptr + main_start + k_pos, mask=in_range, other=-1)
-        valid = in_range & (slot >= 0) & (slot < main_num_rows)
-        safe_slot = tl.where(valid, slot, 0)
-
-        block_idx = safe_slot // main_block_size
-        pos_in_block = safe_slot % main_block_size
-        cache_block_ptr = main_cache_ptr + block_idx.to(tl.int64) * main_cache_stride0
-        token_data_ptr = cache_block_ptr + pos_in_block * 576
-        token_scale_ptr = cache_block_ptr + main_block_size * 576 + pos_in_block * 8
-
-        x_uint8 = tl.load(
-            token_data_ptr[:, None] + nope_offsets[None, :],
-            mask=valid[:, None] & nope_mask[None, :],
-            other=0,
-        )
-        if IS_FNUZ_MAIN:
-            x_fp8 = x_uint8.to(tl.float8e4b8, bitcast=True)
-        else:
-            x_fp8 = x_uint8.to(tl.float8e4nv, bitcast=True)
-        if NOPE_BLOCK == 512:
-            # 8 scale bytes per 512-dim KV row, broadcast over 64 lanes each
-            # instead of 512 single-byte loads (bit-identical).
-            sc8 = tl.load(
-                token_scale_ptr[:, None] + tl.arange(0, 8)[None, :],
-                mask=valid[:, None],
-                other=127,
-            )
-            encoded_scales = tl.reshape(
-                tl.broadcast_to(sc8[:, :, None], (BLOCK_K, 8, 64)),
-                (BLOCK_K, NOPE_BLOCK),
-            )
-        else:
-            encoded_scales = tl.load(
-                token_scale_ptr[:, None] + nope_offsets[None, :] // 64,
-                mask=valid[:, None] & nope_mask[None, :],
-                other=127,
-            )
-        scales = tl.exp2(encoded_scales.to(tl.float32) - 127.0)
-        k_nope = x_fp8.to(tl.bfloat16) * scales.to(tl.bfloat16)
-        k_nope = tl.where(valid[:, None] & nope_mask[None, :], k_nope, zero_nope)
-        k_nope = tl.where(k_nope == k_nope, k_nope, zero_nope)
-
-        rope_ptr = (token_data_ptr + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))
-        k_rope = tl.load(
-            rope_ptr[:, None] + rope_offsets[None, :],
-            mask=valid[:, None],
-            other=0.0,
-        )
-        k_rope = tl.where(valid[:, None], k_rope, zero_rope)
-        k_rope = tl.where(k_rope == k_rope, k_rope, zero_rope)
-
-        scores = tl.dot(q_nope, tl.trans(k_nope)) + tl.dot(q_rope, tl.trans(k_rope))
-        scores *= scale
-        scores = tl.where(head_mask[:, None] & valid[None, :], scores, neg_large)
-
-        m_block = tl.max(scores, axis=1)
-        m_new = tl.maximum(m_i, m_block)
-        alpha = tl.exp(m_i - m_new)
-        p = tl.exp(scores - m_new[:, None])
-        p = tl.where(head_mask[:, None] & valid[None, :], p, 0.0)
-        l_new = l_i * alpha + tl.sum(p, axis=1)
-
-        acc_nope = acc_nope * alpha[:, None] + tl.dot(p.to(k_nope.dtype), k_nope)
-        acc_rope = acc_rope * alpha[:, None] + tl.dot(p.to(k_rope.dtype), k_rope)
-        m_i = m_new
-        l_i = l_new
-
-    if HAS_EXTRA:
-        extra_start = tl.load(extra_indptr_ptr + query_idx)
-        extra_end = tl.load(extra_indptr_ptr + query_idx + 1)
-        extra_len = extra_end - extra_start
-        extra_chunk = (extra_len + NUM_SPLITS - 1) // NUM_SPLITS
-        extra_lo = split_id * extra_chunk
-        extra_hi = tl.minimum(extra_lo + extra_chunk, extra_len)
-
-        for k_start in tl.range(extra_lo, extra_hi, BLOCK_K, num_stages=NUM_STAGES):
-            k_pos = k_start + k_offsets
-            in_range = k_pos < extra_hi
-            slot = tl.load(
-                extra_indices_ptr + extra_start + k_pos, mask=in_range, other=-1
-            )
-            valid = in_range & (slot >= 0) & (slot < extra_num_rows)
-            safe_slot = tl.where(valid, slot, 0)
-
-            block_idx = safe_slot // extra_block_size
-            pos_in_block = safe_slot % extra_block_size
-            cache_block_ptr = (
-                extra_cache_ptr + block_idx.to(tl.int64) * extra_cache_stride0
-            )
-            token_data_ptr = cache_block_ptr + pos_in_block * 576
-            token_scale_ptr = (
-                cache_block_ptr + extra_block_size * 576 + pos_in_block * 8
-            )
-
-            x_uint8 = tl.load(
-                token_data_ptr[:, None] + nope_offsets[None, :],
-                mask=valid[:, None] & nope_mask[None, :],
-                other=0,
-            )
-            if IS_FNUZ_EXTRA:
-                x_fp8 = x_uint8.to(tl.float8e4b8, bitcast=True)
-            else:
-                x_fp8 = x_uint8.to(tl.float8e4nv, bitcast=True)
-            if NOPE_BLOCK == 512:
-                # 8 scale bytes per 512-dim KV row, broadcast over 64 lanes each
-                # instead of 512 single-byte loads (bit-identical).
-                sc8 = tl.load(
-                    token_scale_ptr[:, None] + tl.arange(0, 8)[None, :],
-                    mask=valid[:, None],
-                    other=127,
-                )
-                encoded_scales = tl.reshape(
-                    tl.broadcast_to(sc8[:, :, None], (BLOCK_K, 8, 64)),
-                    (BLOCK_K, NOPE_BLOCK),
-                )
-            else:
-                encoded_scales = tl.load(
-                    token_scale_ptr[:, None] + nope_offsets[None, :] // 64,
-                    mask=valid[:, None] & nope_mask[None, :],
-                    other=127,
-                )
-            scales = tl.exp2(encoded_scales.to(tl.float32) - 127.0)
-            k_nope = x_fp8.to(tl.bfloat16) * scales.to(tl.bfloat16)
-            k_nope = tl.where(valid[:, None] & nope_mask[None, :], k_nope, zero_nope)
-            k_nope = tl.where(k_nope == k_nope, k_nope, zero_nope)
-
-            rope_ptr = (token_data_ptr + NOPE_DIM).to(tl.pointer_type(tl.bfloat16))
-            k_rope = tl.load(
-                rope_ptr[:, None] + rope_offsets[None, :],
-                mask=valid[:, None],
-                other=0.0,
-            )
-            k_rope = tl.where(valid[:, None], k_rope, zero_rope)
-            k_rope = tl.where(k_rope == k_rope, k_rope, zero_rope)
-
-            scores = tl.dot(q_nope, tl.trans(k_nope)) + tl.dot(
-                q_rope,
-                tl.trans(k_rope),
-            )
-            scores *= scale
-            scores = tl.where(head_mask[:, None] & valid[None, :], scores, neg_large)
-
-            m_block = tl.max(scores, axis=1)
-            m_new = tl.maximum(m_i, m_block)
-            alpha = tl.exp(m_i - m_new)
-            p = tl.exp(scores - m_new[:, None])
-            p = tl.where(head_mask[:, None] & valid[None, :], p, 0.0)
-            l_new = l_i * alpha + tl.sum(p, axis=1)
-
-            acc_nope = acc_nope * alpha[:, None] + tl.dot(p.to(k_nope.dtype), k_nope)
-            acc_rope = acc_rope * alpha[:, None] + tl.dot(p.to(k_rope.dtype), k_rope)
-            m_i = m_new
-            l_i = l_new
-
-    # Store raw (un-normalized) partial state for this split. Softmax sink and
-    # final normalization happen in the reduce kernel.
-    pm_base = query_idx * pm_stride0 + split_id * pm_stride_s + head_offsets
-    tl.store(part_m_ptr + pm_base, m_i, mask=head_mask)
-    tl.store(part_l_ptr + pm_base, l_i, mask=head_mask)
-    acc_base = (
-        part_acc_ptr
-        + query_idx * pa_stride0
-        + split_id * pa_stride_s
-        + head_offsets[:, None] * pa_stride_h
+    acc = tl.zeros((BLOCK_H, 512), dtype=tl.float32)
+    m_i, l_i, acc = _sparse_attn_decode_partial_segment(
+        q,
+        main_cache_ptr,
+        main_indices_ptr,
+        main_indptr_ptr,
+        query_idx,
+        split_id,
+        main_cache_stride0,
+        main_num_rows,
+        main_block_size,
+        scale,
+        m_i,
+        l_i,
+        acc,
+        BLOCK_K,
+        NUM_SPLITS,
+        IS_FNUZ_MAIN,
+        False,
     )
+    if HAS_EXTRA:  # The compressed cache is OCP FP8 on every architecture.
+        m_i, l_i, acc = _sparse_attn_decode_partial_segment(
+            q,
+            extra_cache_ptr,
+            extra_indices_ptr,
+            extra_indptr_ptr,
+            query_idx,
+            split_id,
+            extra_cache_stride0,
+            extra_num_rows,
+            extra_block_size,
+            scale,
+            m_i,
+            l_i,
+            acc,
+            BLOCK_K,
+            NUM_SPLITS,
+            False,
+            EXTRA_CACHE_NAN_FREE,
+        )
+
+    # Raw partial state; the reduce kernel applies the sink and normalizes.
+    offsets = (query_idx * NUM_SPLITS + split_id) * num_heads + head_offsets
+    tl.store(part_m_ptr + offsets, m_i, mask=head_mask)
+    tl.store(part_l_ptr + offsets, l_i, mask=head_mask)
     tl.store(
-        acc_base + nope_offsets[None, :],
-        acc_nope,
-        mask=head_mask[:, None] & nope_mask[None, :],
-    )
-    tl.store(
-        acc_base + NOPE_DIM + rope_offsets[None, :],
-        acc_rope,
+        part_acc_ptr + offsets[:, None] * 512 + dim_offsets[None, :],
+        acc,
         mask=head_mask[:, None],
     )
 
@@ -4783,8 +4733,8 @@ def _rocm_sparse_attn_decode_ragged_triton(
         and extra_indices is not None
         and extra_indptr is not None
     )
-    assert not extra_cache_nan_free or (_ON_GFX950 and has_extra), (
-        "extra_cache_nan_free requires a gfx950 compressed cache with trusted "
+    assert not extra_cache_nan_free or has_extra, (
+        "extra_cache_nan_free requires a compressed cache with trusted "
         "canonical-writer provenance"
     )
     if has_extra:
@@ -4991,11 +4941,6 @@ def _rocm_sparse_attn_decode_ragged_triton(
             q.stride(1),
             main_cache.stride(0),
             extra_cache.stride(0),
-            part_m.stride(0),
-            part_m.stride(1),
-            part_acc.stride(0),
-            part_acc.stride(1),
-            part_acc.stride(2),
             main_cache.shape[0] * main_cache.shape[1],
             extra_cache.shape[0] * extra_cache.shape[1],
             main_cache.shape[1],
@@ -5003,19 +4948,11 @@ def _rocm_sparse_attn_decode_ragged_triton(
             scale,
             num_heads,
             HAS_EXTRA=has_extra,
-            NOPE_DIM=nope_head_dim,
-            NOPE_BLOCK=nope_block,
-            ROPE_DIM=rope_head_dim,
-            # main_cache = swa_k_cache (C++ encoder, FNUZ on gfx942 / OCP on gfx950).
-            # extra_cache = compressed kv_cache (Triton encoder, OCP everywhere).
-            # Reading both with a single IS_FNUZ would decode one of them with the
-            # wrong FNUZ/OCP scale ratio (~1.87×).
             IS_FNUZ_MAIN=is_fnuz,
-            IS_FNUZ_EXTRA=False,
+            EXTRA_CACHE_NAN_FREE=extra_cache_nan_free,
             BLOCK_H=block_h,
             BLOCK_K=block_k,
             NUM_SPLITS=num_splits,
-            NUM_STAGES=1,
             num_warps=4,
         )
 
@@ -5379,7 +5316,11 @@ def rocm_sparse_attn_decode(
         direct_out = None
     else:
         assert output is not None
-        direct_out = output if _ON_GFX950 and output.dtype == torch.bfloat16 else None
+        direct_out = (
+            output
+            if (_ON_GFX942 or _ON_GFX950) and output.dtype == torch.bfloat16
+            else None
+        )
     attn_out = _rocm_sparse_attn_decode_triton(
         q=q,
         main_cache=swa_k_cache,
