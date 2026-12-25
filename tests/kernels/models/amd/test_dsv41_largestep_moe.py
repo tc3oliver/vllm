@@ -49,12 +49,14 @@ ROWS = [
     pytest.param(48, id="M48-8req"),
     pytest.param(96, id="M96-16req"),
     pytest.param(144, id="M144-24req"),
-    pytest.param(256, id="M256-max"),
+    pytest.param(256, id="M256"),
+    pytest.param(384, id="M384"),
+    pytest.param(512, id="M512-max"),
 ]
 TPS = [pytest.param(8, id="TP8-inter288"), pytest.param(4, id="TP4-inter576")]
 # Uniform: 6 distinct random experts a token, about 4 picks an expert at 256
 # rows. Skewed: every token picks expert 5, the other 5 from a Zipf draw, so
-# expert 5 fills up to 16 groups of 16 and the next experts fill several, as
+# expert 5 fills up to 32 groups of 16 and the next experts fill several, as
 # real routing does.
 ROUTING = [pytest.param("uniform", id="uniform"), pytest.param("skewed", id="skewed")]
 
@@ -197,7 +199,8 @@ def test_block_matches_fp64_reference(tp: int, rows: int, routing: str):
     [
         pytest.param(45, 3, id="M45-pad3-to-48"),
         pytest.param(50, 6, id="M50-pad6-to-56"),
-        pytest.param(250, 6, id="M250-pad6-to-max"),
+        pytest.param(250, 6, id="M250-pad6-to-256"),
+        pytest.param(506, 6, id="M506-pad6-to-max"),
     ],
 )
 def test_block_padding_rows_change_nothing(tp: int, rows: int, pad: int):
@@ -223,7 +226,8 @@ def test_block_padding_rows_change_nothing(tp: int, rows: int, pad: int):
     [
         pytest.param(43, id="M43-min"),
         pytest.param(144, id="M144-24req"),
-        pytest.param(256, id="M256-max"),
+        pytest.param(256, id="M256"),
+        pytest.param(512, id="M512-max"),
     ],
 )
 def test_block_on_the_folded_copy_is_bit_exact(rows: int):
@@ -364,7 +368,8 @@ def test_stage_combine_matches_fp64_reference(rows: int):
         pytest.param(1, id="M1"),
         pytest.param(16, id="M16-one-group-per-expert"),
         pytest.param(96, id="M96-several-groups"),
-        pytest.param(256, id="M256-max"),
+        pytest.param(256, id="M256"),
+        pytest.param(512, id="M512-max"),
     ],
 )
 def test_pick_sort_matches_reference_table(rows: int):
@@ -403,7 +408,8 @@ def test_pick_sort_matches_reference_table(rows: int):
     [
         pytest.param(43, 5, id="M43-pad5"),
         pytest.param(78, 18, id="M78-pad18"),
-        pytest.param(250, 6, id="M250-pad6-to-max"),
+        pytest.param(250, 6, id="M250-pad6-to-256"),
+        pytest.param(506, 6, id="M506-pad6-to-max"),
     ],
 )
 def test_pick_sort_skips_padding_rows(rows: int, pad: int):
@@ -438,7 +444,7 @@ def test_pick_sort_skips_padding_rows(rows: int, pad: int):
 @needs_gfx942
 @pytest.mark.parametrize(
     "rows", [pytest.param(1, id="M1"), pytest.param(48, id="M48"),
-             pytest.param(256, id="M256")]
+             pytest.param(256, id="M256"), pytest.param(512, id="M512")]
 )  # fmt: skip
 def test_quant_x_matches_reference_bytes(rows: int):
     """`moe_xq.build_quant_x` writes the bytes and codes of `quant_rows`

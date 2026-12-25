@@ -1666,7 +1666,10 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
         pytest.param(48, False, id="M48"),
         pytest.param(144, False, id="M144"),
         pytest.param(256, False, id="M256"),
+        pytest.param(384, False, id="M384"),
+        pytest.param(512, False, id="M512"),
         pytest.param(96, True, id="M96-image-tokens"),
+        pytest.param(512, True, id="M512-image-tokens"),
     ],
 )
 def test_largestep_hook_matches_moe(

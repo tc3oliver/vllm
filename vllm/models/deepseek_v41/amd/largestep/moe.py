@@ -35,9 +35,9 @@ class _Scratch:
     a rank share one set (`_scratch`): the layers run one after another on one
     stream. A call returns a view of `routed`, which the next layer's call
     overwrites, so the caller must consume it before then: `LargeStepHook`
-    adds the shared expert into a new tensor at once. One set is 22.4 MB at
-    TP4 and 21.1 MB at TP8 (the y rows dominate), where one set a layer would
-    be about 0.9 GB a rank over 40 layers."""
+    adds the shared expert into a new tensor at once. One set is 44.8 MB at
+    TP4 and 42.1 MB at TP8 (the y rows dominate), where one set a layer would
+    be about 1.8 GB a rank over 40 layers."""
 
     def __init__(self, tp: int, device: torch.device):
         m, p, i = MAX_ROWS, MAX_ROWS * TOPK, MOE_INTER // tp

@@ -1107,6 +1107,7 @@ LOGPROB_TOL = 0.3
     [
         pytest.param(4, 100, 104, id="TP4-100req-padded-to-104"),
         pytest.param(4, 106, 112, id="TP4-106req-padded-to-112"),
+        pytest.param(4, 300, 320, id="TP4-300req-padded-to-320"),
         pytest.param(8, 45, 48, id="TP8-45req-padded-to-48"),
     ],
 )
@@ -1128,8 +1129,10 @@ def test_largestep_in_padded_cuda_graphs(
     import flydsl  # noqa: F401  # on gfx942 a missing FlyDSL fails, not skips
 
     g = torch.Generator().manual_seed(1)
+    # All prompts prefill in one step: 300 of them are a third as long, so that
+    # the step stays near 120k tokens and fits in memory.
     prompts = [
-        torch.randint(1000, 60000, (n,), generator=g).tolist()
+        torch.randint(1000, 60000, (n // max(1, rows // 100),), generator=g).tolist()
         for n in torch.randint(300, 2000, (rows,), generator=g).tolist()
     ]
     # gfx942 runs one decode an engine (`_decodes`), so [0] is the decode.

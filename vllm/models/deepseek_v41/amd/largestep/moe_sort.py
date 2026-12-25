@@ -23,7 +23,7 @@ from vllm.models.deepseek_v41.amd.mono.common.ops import popcount, rsrc
 from .shapes import EXPERTS, GROUP, GROUP_WORDS, TOPK
 
 THREADS = 512
-MAX_ROWS = 256
+MAX_ROWS = 512
 MAX_PICKS = MAX_ROWS * TOPK
 MASK_WORDS = MAX_ROWS // 32
 _STREAM = fx.Stream(None)
@@ -44,7 +44,8 @@ def build_moe_sort(experts: int = EXPERTS):
         mask: fx.Array[fx.Int32, THREADS * MASK_WORDS, 16]
         scan: fx.Array[fx.Int32, 2 * THREADS, 16]
         first: fx.Array[fx.Int32, THREADS, 16]
-        slots: fx.Array[fx.Int32, max_groups * GROUP, 16]
+        # pick ids, below MAX_PICKS: 16 bits keep the struct in 64 KB of LDS
+        slots: fx.Array[fx.Int16, max_groups * GROUP, 16]
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def kernel(topk_ids: Int64, picks: Int32, table: Int64, count: Int64):
@@ -55,7 +56,7 @@ def build_moe_sort(experts: int = EXPERTS):
         for w in range_constexpr(MASK_WORDS):
             fx.ptr_store(fx.Int32(0), mask + tid * MASK_WORDS + w)
         for i in range(tid, max_groups * GROUP, THREADS):
-            fx.ptr_store(fx.Int32(-1), slots + i)
+            fx.ptr_store(fx.Int16(-1), slots + i)
         gpu.barrier()
         # 1. each expert's token mask. The router gives CUDA graph padding rows
         # expert -1 (VLLM_MOE_SKIP_PADDING): such a pick is in no mask and no
@@ -112,7 +113,7 @@ def build_moe_sort(experts: int = EXPERTS):
                         m, (w == t // 32).select(m & below, fx.Int32(0))
                     )
                     k = k + popcount(m)
-                fx.ptr_store(i, slots + fx.ptr_load(first + e) * GROUP + k)
+                fx.ptr_store(fx.Int16(i), slots + fx.ptr_load(first + e) * GROUP + k)
         gpu.barrier()
         # 4. the table's rows and the group count
         for g in range(first0, first0 + ng, 1):
@@ -121,7 +122,7 @@ def build_moe_sort(experts: int = EXPERTS):
             bo.buffer_store(head, rsrc(table), g * GROUP_WORDS)
         for i in range(tid, total * GROUP, THREADS):
             at = i // GROUP * GROUP_WORDS + 4 + i % GROUP
-            bo.buffer_store(fx.ptr_load(slots + i), rsrc(table), at)
+            bo.buffer_store(fx.Int32(fx.ptr_load(slots + i)), rsrc(table), at)
         if tid == 0:
             bo.buffer_store(total, rsrc(count), 0)
         return
