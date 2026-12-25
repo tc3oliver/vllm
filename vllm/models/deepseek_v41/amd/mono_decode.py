@@ -808,7 +808,7 @@ class MonoDecodeLayer:
         decode step, which must not allocate, exchange handles or sync.
 
         On gfx942 it also gives `layer` (the decoder layer) the large-step MoE
-        block for the decode steps above this layer's row limit
+        block for the steps above this layer's row limit
         (`largestep.moe.LargeStepHook`), which reads the gfx942 weight copies
         made here."""
         _mono_runner(device, self if self.draft else None, self.plain_fp8_kv)
@@ -963,26 +963,10 @@ class MonoDecodeLayer:
         return None
 
     @staticmethod
-    def decode_step(
-        layer: "DeepseekV4DecoderLayer", rows: int, max_rows: int
-    ) -> str | None:
-        """Why a step of `rows` rows takes the original path, or None for a
-        decode-only step of at most `max_rows` rows: the same check the mono
-        decode layer makes, for other blocks that take decode-only steps (the
-        gfx942 large-step MoE)."""
-        return MonoDecodeLayer._decode_step(layer, rows, max_rows)[0]
-
-    @staticmethod
-    def _decode_step(
-        layer: "DeepseekV4DecoderLayer", rows: int, max_rows: int | None = None
-    ):
+    def _decode_step(layer: "DeepseekV4DecoderLayer", rows: int):
         """(why this step takes the original path -- None for a decode-only step
-        the kernels take -- the layer's SWA metadata, its compressed cache's).
-        `max_rows` defaults to the mono decode layer's limit. The gfx942
-        large-step MoE (`largestep.moe`) passes its own limit, so it takes the
-        same decode-only steps above the mono limit."""
-        limit = _max_rows() if max_rows is None else max_rows
-        if not 1 <= rows <= limit:
+        the kernels take -- the layer's SWA metadata, its compressed cache's)."""
+        if not 1 <= rows <= _max_rows():
             return f"{rows} rows", None, None
         if not is_forward_context_available():
             return "no forward context", None, None

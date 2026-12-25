@@ -487,59 +487,25 @@ def test_quant_h_matches_reference_bytes(tp: int, picks: int):
         assert torch.equal(got, want)
 
 
-@pytest.mark.parametrize(
-    "rows,prefills,decodes,decode_tokens,takes",
-    [
-        pytest.param(48, 0, 8, 48, True, id="decode-only-verify-step"),
-        pytest.param(256, 0, 42, 252, True, id="largest-step-graph-padded-to-256"),
-        pytest.param(42, 0, 7, 42, False, id="mono-decode-layer-step"),
-        pytest.param(257, 0, 43, 257, False, id="above-block-limit"),
-        pytest.param(96, 1, 0, 0, False, id="prefill-chunk"),
-        pytest.param(96, 1, 8, 48, False, id="mixed-batch"),
-    ],
-)
 @needs_gfx942
-def test_takes_decode_only_steps(rows, prefills, decodes, decode_tokens, takes):
-    """`LargeStepHook.takes` takes decode-only steps of 43 to 256 rows and
-    nothing else, by the same attention-metadata check as the mono decode layer
-    (`MonoDecodeLayer.decode_step`). The hook's block is not built and the
-    forward context carries only the layer's SWA metadata, so no kernel runs.
-    The test still carries the gfx942 mark, because importing the hook imports
-    the FlyDSL kernel modules, and only the gfx942 images are sure to have
-    FlyDSL."""
-    import types
-
-    from vllm.config import CUDAGraphMode
-    from vllm.forward_context import ForwardContext, override_forward_context
-    from vllm.models.deepseek_v41.amd.largestep.moe import LargeStepHook
-
-    swa = types.SimpleNamespace(
-        num_prefills=prefills, num_decodes=decodes, num_decode_tokens=decode_tokens
+def test_takes_steps_by_their_shape():
+    """`LargeStepHook.takes` takes bf16 steps of MIN_ROWS to MAX_ROWS rows,
+    whatever the rows are (prompt or decode) and whichever graph they run in:
+    there is no forward context here to tell. The test carries the gfx942 mark
+    because importing the hook imports the FlyDSL kernel modules, and only the
+    gfx942 images are sure to have FlyDSL."""
+    from vllm.models.deepseek_v41.amd.largestep.moe import (
+        MAX_ROWS,
+        MIN_ROWS,
+        LargeStepHook,
     )
-    attn = types.SimpleNamespace(
-        swa_cache_layer=types.SimpleNamespace(prefix="l.swa"),
-        compressed_cache_prefix=None,
-    )
-    layer = types.SimpleNamespace(attn=attn)
+
     hook = LargeStepHook.__new__(LargeStepHook)
-    hook._layer = lambda: layer
-    fc = ForwardContext.__new__(ForwardContext)
-    fc.attn_metadata = {"l.swa": swa}  # type: ignore[dict-item]
-    fc.cudagraph_runtime_mode = CUDAGraphMode.FULL
-    x = torch.empty(rows, 8, dtype=torch.bfloat16)
-    with override_forward_context(fc):
-        assert hook.takes(x) is takes
-    # A PIECEWISE graph is replayed for mixed batches too: never the block.
-    fc.cudagraph_runtime_mode = CUDAGraphMode.PIECEWISE
-    with override_forward_context(fc):
-        assert hook.takes(x) is False
+    x = torch.empty(MAX_ROWS + 1, 8, dtype=torch.bfloat16)
+    for rows in range(1, MAX_ROWS + 2):
+        assert hook.takes(x[:rows]) is (MIN_ROWS <= rows <= MAX_ROWS), rows
     # The kernels read x as bf16 bits: any other dtype takes the original path.
-    fc.cudagraph_runtime_mode = CUDAGraphMode.FULL
-    with override_forward_context(fc):
-        assert hook.takes(x.half()) is False
-    # No forward context (a profile or dummy run): the original path.
-    with override_forward_context(None):
-        assert hook.takes(x) is False
+    assert hook.takes(x[:MAX_ROWS].half()) is False
 
 
 def _gate_layer(**ffn_overrides):

@@ -188,8 +188,8 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             self.n_physical_experts = self.n_routed_experts
             self.n_local_physical_experts = self.n_local_experts
             self.n_redundant_experts = 0
-        # Under --monokernel on gfx942, decode steps too large for the mono
-        # decode layer run this block on the large-step kernels
+        # Under --monokernel on gfx942, steps of up to 256 rows that the mono
+        # decode layer does not take run this block on the large-step kernels
         # (`largestep.moe`, built after the weights load). The gate needs the
         # mono decode layer's routed-expert copies, so MegaMoE never takes it.
         self.largestep = None

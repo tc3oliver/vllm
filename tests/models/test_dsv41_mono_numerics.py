@@ -1546,8 +1546,7 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
 
     With `image`, the layer has the image routing bias (`bias_vl`) and every
     LS_IMAGE_EVERY-th token is an image sentinel id, which routes with it in
-    the block (vLLM's router). Stock's AITER routing has no bias_vl and is
-    compared with the text-bias routing instead.
+    the block and in stock (both through vLLM's router).
 
     Pass: stock's error against ref is below LS_STOCK_RTOL and the block's
     below LS_BLOCK_RTOL. The block quantizes x and the intermediate to MXFP8 (as the
@@ -1613,10 +1612,7 @@ def _check_largestep_hook(rank: int, tp: int, device, rows: int, image: bool) ->
         moe.experts.router.bias_vl = moe.gate.bias_vl
         moe.experts.router.image_sentinel_lo = lo
     process_weights_after_loading(moe, vc.model_config, device)
-    # The decoder layer is only read by `takes`, which this test does not call
-    # (it calls `forward` directly), so a bare module whose weak reference
-    # dies at once is enough.
-    hook = LargeStepHook(torch.nn.Module(), moe, tp, device)
+    hook = LargeStepHook(moe, tp, device)
 
     g = torch.Generator(device=device).manual_seed(3000 + rows)
     x = (torch.randn(rows, HIDDEN, generator=g, device=device) * 0.5).to(torch.bfloat16)

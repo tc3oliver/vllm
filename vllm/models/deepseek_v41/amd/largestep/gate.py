@@ -8,8 +8,8 @@ stage kernels launch one CTA a CU), the model runs in bf16, TP is 4 or 8, and
 VLLM_BATCH_INVARIANT is off, and
 the layer has the shapes the kernels are built for (`largestep.shapes`: 384
 experts, top 6, hidden 5120). The block then
-takes the decode steps the mono decode layer is too small for
-(`largestep.moe.min_rows` to `MAX_ROWS` rows)."""
+takes the steps of `largestep.moe.MIN_ROWS` to `MAX_ROWS` rows that the mono
+decode layer does not run, with or without prompt rows."""
 
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
@@ -60,10 +60,10 @@ def build(layer):
     experts = getattr(ffn.experts, "routed_experts", None)
     if getattr(experts, "mono942", None) is None:
         return None
-    hook = lsmoe.LargeStepHook(layer, ffn, tp, layer.attn_norm.weight.device)
+    hook = lsmoe.LargeStepHook(ffn, tp, layer.attn_norm.weight.device)
     logger.info_once(
-        "DSv4.1 gfx942 large-step MoE on (decode steps of %d to %d rows)",
-        lsmoe.min_rows(),
+        "DSv4.1 gfx942 large-step MoE on (steps of %d to %d rows)",
+        lsmoe.MIN_ROWS,
         lsmoe.MAX_ROWS,
     )
     return hook

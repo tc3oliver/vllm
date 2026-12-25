@@ -11,13 +11,10 @@ layer's gfx942 copies (`mono942`). The shared expert is the layer's own
 """
 
 import functools
-import weakref
 
 import torch
 
-from vllm.models.deepseek_v41.amd import mono_decode
 from vllm.models.deepseek_v41.amd.mono.stages.dims import MOE_INTER
-from vllm.models.deepseek_v41.amd.mono_decode import MonoDecodeLayer
 from vllm.v1.attention.ops.flydsl_kernels import _run_compiled
 
 from .moe_down import build_moe_down
@@ -27,11 +24,9 @@ from .moe_ug import build_moe_ug
 from .moe_xq import build_quant_x
 from .shapes import EXPERTS, GROUP, HIDDEN, TOPK
 
-
-def min_rows() -> int:
-    """The smallest step the block takes: smaller ones run the mono decode
-    layer, larger ones (past MAX_ROWS) vLLM's MoE."""
-    return mono_decode._max_rows() + 1
+# The smallest step the block takes, the smallest one it was measured on: from
+# here to MAX_ROWS it is faster than vLLM's MoE at every width measured at TP4.
+MIN_ROWS = 8
 
 
 class _Scratch:
@@ -137,9 +132,9 @@ class LargeStepMoE:
 class LargeStepHook:
     """`DeepseekV4MoE.largestep`: decides per call and runs the block.
 
-    It takes decode-only steps of min_rows() to MAX_ROWS rows, the same check
-    as the mono decode layer (`MonoDecodeLayer.decode_step`). Prefill chunks
-    and mixed batches of that size take the original path.
+    It takes any step of MIN_ROWS to MAX_ROWS rows, in a FULL or PIECEWISE
+    graph or eager: the block works row by row, so prompt rows need nothing
+    that decode rows do not. The mono decode layer runs before it.
 
     The router is the layer's own (`experts.router.select_experts`), so the
     top-6 and weights are those of the original path, including the image
@@ -147,23 +142,16 @@ class LargeStepHook:
     routed + shared sum; the TP all-reduce is vLLM's, as the original path
     does it inside the fused MoE."""
 
-    def __init__(self, layer, moe_layer, tp: int, device: torch.device):
-        # The decoder layer, whose attention metadata says whether a step is
-        # decode-only. A weak reference: the layer owns this hook.
-        self._layer = weakref.ref(layer)
+    def __init__(self, moe_layer, tp: int, device: torch.device):
         self.block = LargeStepMoE(moe_layer.experts.routed_experts, tp, device)
 
     def takes(self, x: torch.Tensor) -> bool:
         # The quantization kernels read x as bf16 bits.
-        if x.dtype != torch.bfloat16:
-            return False
-        if x.dim() != 2 or not min_rows() <= x.shape[0] <= MAX_ROWS:
-            return False
-        layer = self._layer()
-        if layer is None:
-            return False
-        why = MonoDecodeLayer.decode_step(layer, x.shape[0], MAX_ROWS)
-        return why is None
+        return (
+            x.dtype == torch.bfloat16
+            and x.dim() == 2
+            and MIN_ROWS <= x.shape[0] <= MAX_ROWS
+        )
 
     def forward(self, moe_layer, x: torch.Tensor, input_ids) -> torch.Tensor:
         from vllm.distributed import tensor_model_parallel_all_reduce
