@@ -46,11 +46,9 @@ BLOCKS = 304
 WAVES = THREADS // 64
 KB = HIDDEN // 32  # 160 K blocks of 32
 KB_WAVE = KB // WAVES  # 20 a wave
-# K blocks a load round of a wave: 4 (one 16-byte load a lane of the
-# tile-major weights covers 4 blocks), and rounds in flight ahead of the one
-# computing.
+# K blocks a load round of a wave: one 16-byte load a lane of the tile-major
+# weights covers 4 blocks.
 ROUND = 4
-AHEAD = 2
 LOG2E = 1.4426950408889634
 
 
@@ -60,24 +58,19 @@ def _w_round_loads(w, ws, e, n_rows, tile, kb0, lane):
     `fp4_tile_major`: a 64-byte K step of a tile's 16 rows is 1 KB, lane l's
     16 bytes at 16 l, which are its 4 blocks' dwords (row l % 16, K chunk
     l / 16). Codes `codes_tile_rounds` with 8-block rounds: 16 rows x 8
-    bytes a round, lane group j's rows 4 j .. 4 j + 3 at 32 j. Returns the 4
-    weight dwords and, for each of the lane's 4 rows, the round's 4 code
-    bytes as one dword."""
+    bytes a round, lane group j's rows 4 j .. 4 j + 3 at 32 j. Returns the loads
+    as they are: `_w_round` takes the values out of them at their use, since a
+    copy of a loaded register waits for its load."""
     j = lane // 16
     kd = HIDDEN // 2 // 4  # dwords a weight row
     tile_row = e * n_rows + tile * 16
     base = fresh(tile_row * kd + 4 * lane) + kb0 * 64
-    v = fx.Vector(
+    wv = fx.Vector(
         bo.buffer_load(rsrc(w), base, vec_width=4, dtype=T.i32, cache_modifier=CM_NT)
     )
-    wd = [fx.Int32(v[b]) for b in range(4)]
-    # Codes: 8-block rounds, so a 4-block round is the low or high half of
-    # each row's 8 bytes. Row 4 j + q's 8 bytes start at byte
-    # 8 (4 j + q) of the 128-byte round.
-    rnd8 = kb0 // 8
-    half = (kb0 // 4) % 2
-    kc = KB  # code bytes a row
-    sbase = fresh(tile_row * (kc // 4) + 8 * j) + rnd8 * 32
+    # Codes: row 4 j + q's 8 bytes start at byte 8 (4 j + q) of the 128-byte
+    # round.
+    sbase = fresh(tile_row * (KB // 4) + 8 * j) + kb0 // 8 * 32
     # The lane's 4 rows are 32 bytes: two 16-byte loads (a buffer load takes
     # 16 bytes at most).
     sv = [
@@ -88,6 +81,16 @@ def _w_round_loads(w, ws, e, n_rows, tile, kb0, lane):
         )
         for i in range(2)
     ]
+    return [wv, *sv]
+
+
+def _w_round(ops, kb0):
+    """`_w_round_loads`' 4 weight dwords and, for each of the lane's 4 rows, the
+    round's 4 code bytes as one dword: a 4-block round is the low or high half
+    of each row's 8 bytes."""
+    wv, *sv = ops
+    half = (kb0 // 4) % 2
+    wd = [fx.Int32(wv[b]) for b in range(4)]
     codes = [fx.Int32(sv[q // 2][2 * (q % 2) + half]) for q in range(4)]
     return wd, codes
 
@@ -206,31 +209,32 @@ def build_moe_ug(
             bx, cw = _x_loads(xb, xs, tok, kb0, lane)
             cb0 = fx.max(u0 - g * col_blocks, fx.Int32(0))
             cb1 = fx.min(u1 - g * col_blocks, fx.Int32(col_blocks))
+            rounds = KB_WAVE // ROUND
+
+            def round_ops(cb, r, e=e):
+                return [
+                    _w_round_loads(
+                        w13, w13_s, e, n_rows, 2 * cb + t, kb0 + ROUND * r, lane
+                    )
+                    for t in range(2)
+                ]
+
+            ops = [round_ops(cb0, r) for r in range(rounds)]
             for cb in range(cb0, cb1, 1):
                 # The unit's two tiles: tile 2 cb holds columns 16 cb .. + 7 (gate
                 # and up interleaved a row), tile 2 cb + 1 columns 16 cb + 8 .. + 15.
                 accs = [fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(2)]
-                # Weight loads run AHEAD rounds before their MFMAs.
-                rounds = KB_WAVE // ROUND
-
-                def round_ops(r, e=e, cb=cb):
-                    return [
-                        _w_round_loads(
-                            w13, w13_s, e, n_rows, 2 * cb + t, kb0 + ROUND * r, lane
-                        )
-                        for t in range(2)
-                    ]
-
-                pending = [round_ops(r) for r in range(min(AHEAD, rounds))]
+                # A round's registers take the next column block's round once
+                # used, so a whole unit of weights is always in flight (the
+                # last column block loads its own again).
+                nxt = fx.min(cb + 1, cb1 - 1)
                 for r in range_constexpr(rounds):
-                    if r + AHEAD < rounds:
-                        pending.append(round_ops(r + AHEAD))
-                    ops = pending[r]
+                    cur = [_w_round(ops[r][t], kb0 + ROUND * r) for t in range(2)]
                     for b in range_constexpr(ROUND):
                         kb = ROUND * r + b
                         sx = _byte(cw, kb)
                         for t in range_constexpr(2):
-                            wd, codes = ops[t]
+                            wd, codes = cur[t]
                             even, odd = _w_fnuz(wd[b], fold)
                             d = mfma_fp8(
                                 pair_i64(even, odd),
@@ -247,6 +251,7 @@ def build_moe_ug(
                             accs[t] = fx.Vector.from_elements(vals, fx.Float32)
                     accs = [pin_acc(a) for a in accs]
                     rocdl.sched_barrier(0)
+                    ops[r] = round_ops(nxt, r)
                 for t in range_constexpr(2):
                     fx.ptr_store(accs[t], red + ((wave * 2 + t) * 64 + lane) * 4)
                 gpu.barrier()
@@ -272,17 +277,9 @@ def build_moe_ug(
                     uc = fx.max(fx.min(gu[1], fx.Float32(LIMIT)), fx.Float32(-LIMIT))
                     sig = hw_rcp(fx.Float32(1.0) + hw_exp2(gc * fx.Float32(-LOG2E)))
                     v = bf16_round(gc * sig * uc)
-                    p = fx.Int32(
-                        bo.buffer_load(
-                            rsrc(groups),
-                            g * GROUP_WORDS + 4 + pk,
-                            vec_width=1,
-                            dtype=T.i32,
-                        )
-                    )
-                    if p >= 0:
+                    if pick >= 0:
                         bo.buffer_store(
-                            v.to(fx.BFloat16), rsrc(h), p * inter + 16 * cb + col
+                            v.to(fx.BFloat16), rsrc(h), pick * inter + 16 * cb + col
                         )
                 gpu.barrier()
 
