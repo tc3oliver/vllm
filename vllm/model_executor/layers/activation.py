@@ -69,6 +69,64 @@ def swiglustep_and_mul_triton(
     )
 
 
+@triton.jit
+def _silu_and_mul_with_clamp_kernel(
+    o_ptr,
+    o_stride,
+    x_ptr,
+    x_stride,
+    limit: tl.constexpr,
+    alpha: tl.constexpr,
+    beta: tl.constexpr,
+    d,
+    BLOCK_SIZE: tl.constexpr,
+) -> None:
+    i = tl.program_id(axis=0).to(tl.int64)
+    offsets = tl.program_id(axis=1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < d
+    x_row_ptr = x_ptr + x_stride * i
+
+    gate = tl.load(x_row_ptr + offsets, mask=mask).to(tl.float32)
+    up = tl.load(x_row_ptr + offsets + d, mask=mask).to(tl.float32)
+    gate = tl.minimum(gate, limit, tl.PropagateNan.ALL)
+    up = tl.maximum(up, -limit, tl.PropagateNan.ALL)
+    up = tl.minimum(up, limit, tl.PropagateNan.ALL)
+
+    result = gate * tl.sigmoid(alpha * gate) * (up + beta)
+    result = result.to(o_ptr.dtype.element_ty)
+    tl.store(o_ptr + o_stride * i + offsets, result, mask=mask)
+
+
+def silu_and_mul_with_clamp_triton(
+    output: torch.Tensor,
+    input: torch.Tensor,
+    limit: float,
+    alpha: float = 1.0,
+    beta: float = 0.0,
+) -> None:
+    """`torch.ops._C.silu_and_mul_with_clamp` with FP32 intermediates.
+
+    The `_C` kernel rounds silu(gate) to the output dtype before it multiplies
+    by up; this one rounds once, like the Inductor-compiled `forward_native`."""
+    d = input.shape[-1] // 2
+    x = input.reshape(-1, 2 * d)
+    if x.shape[0] == 0:
+        return
+    o = output.view(-1, d)
+    BLOCK_SIZE = 1024
+    _silu_and_mul_with_clamp_kernel[(x.shape[0], triton.cdiv(d, BLOCK_SIZE))](
+        o,
+        o.stride(0),
+        x,
+        x.stride(0),
+        limit=limit,
+        alpha=alpha,
+        beta=beta,
+        d=d,
+        BLOCK_SIZE=BLOCK_SIZE,
+    )
+
+
 # --8<-- [start:fatrelu_and_mul]
 @CustomOp.register("fatrelu_and_mul")
 class FatreluAndMul(CustomOp):
@@ -234,7 +292,11 @@ class SiluAndMulWithClamp(CustomOp):
         self.alpha = float(alpha)
         self.beta = float(beta)
         if current_platform.is_cuda_alike():
-            self.op = torch.ops._C.silu_and_mul_with_clamp
+            self.op = (
+                silu_and_mul_with_clamp_triton
+                if current_platform.is_rocm()
+                else torch.ops._C.silu_and_mul_with_clamp
+            )
 
     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
         d = x.shape[-1] // 2
@@ -250,8 +312,7 @@ class SiluAndMulWithClamp(CustomOp):
         return out
 
     def forward_hip(self, x: torch.Tensor) -> torch.Tensor:
-        # Limit the ROCm _C path to the default case to avoid the
-        # precision loss MiniMax saw without fp32 intermediates.
+        # Limit the ROCm kernel to the default alpha and beta.
         if self.alpha == 1.0 and self.beta == 0.0:
             return self.forward_cuda(x)
         return self.forward_native(x)

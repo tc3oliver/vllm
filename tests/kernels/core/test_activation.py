@@ -353,6 +353,23 @@ def test_silu_and_mul_with_clamp(
     )
 
 
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm kernel")
+@pytest.mark.parametrize("num_tokens", [1, 49, 512])
+@torch.inference_mode()
+def test_silu_and_mul_with_clamp_matches_inductor(
+    default_vllm_config, num_tokens: int
+) -> None:
+    """The op must round once, like the `forward_native` that Inductor compiles:
+    the same model then gives the same bits with and without torch.compile."""
+    default_vllm_config.compilation_config.custom_ops = ["all"]
+    layer = SiluAndMulWithClamp(10.0)
+    assert layer._forward_method == layer.forward_hip
+    set_random_seed(0)
+    x = torch.randn(num_tokens, 2 * 576, dtype=torch.bfloat16, device="cuda") * 4
+    expected = torch.compile(layer.forward_native, dynamic=True)(x)
+    torch.testing.assert_close(layer(x), expected, atol=0.0, rtol=0.0)
+
+
 MOE_ACTIVATION_CASES = [
     pytest.param(MoEActivation.SILU, ApplyMoEActivationConfig(), id="silu"),
     pytest.param(
