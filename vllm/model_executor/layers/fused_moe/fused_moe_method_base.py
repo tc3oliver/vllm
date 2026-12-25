@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 
 class FusedMoEMethodBase(QuantizeMethodBase):
     accepts_quantized_input: bool = False
+    # Whether `apply_monolithic` takes `row_experts`, each row's experts picked
+    # by the caller, in place of the kernel's own top-k.
+    accepts_row_experts: bool = False
 
     def __init__(self, moe: FusedMoEConfig):
         super().__init__()

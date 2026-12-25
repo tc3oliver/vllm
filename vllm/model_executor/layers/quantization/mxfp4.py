@@ -578,6 +578,10 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         self.w13_precision_config = None
         self.w2_precision_config = None
 
+    @property
+    def accepts_row_experts(self) -> bool:  # type: ignore[override]
+        return self.mxfp4_backend == Mxfp4MoeBackend.AITER_TRITON_MXFP4_BF16
+
     def _select_backend(
         self,
     ) -> tuple[Mxfp4MoeBackend, type[mk.FusedMoEExperts] | None]:
@@ -996,9 +1000,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
         x: torch.Tensor,
         router_logits: torch.Tensor,
         input_ids: torch.Tensor | None = None,
+        row_experts: torch.Tensor | None = None,
     ) -> torch.Tensor | UnfinalizedMoEOutput:
         assert self.is_monolithic
         assert self.moe_kernel is not None
+        hash_indices_table = layer.hash_indices_table
+        if row_experts is not None:
+            # A hash table with one entry a row. Padding rows (-1) take any
+            # distinct experts: their outputs are discarded.
+            rows, topk = row_experts.shape
+            order = torch.arange(max(rows, topk), device=x.device, dtype=torch.int32)
+            hash_indices_table = torch.where(row_experts < 0, order[:topk], row_experts)
+            input_ids = order[:rows]
         return self.moe_kernel.apply_monolithic(
             hidden_states=x,
             w1=triton_weight(layer, "w13_weight"),
@@ -1014,7 +1027,7 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             routed_scaling_factor=layer.routed_scaling_factor,
             routing_sink=layer.routing_sink,
             input_ids=input_ids,
-            hash_indices_table=layer.hash_indices_table,
+            hash_indices_table=hash_indices_table,
         )
 
 

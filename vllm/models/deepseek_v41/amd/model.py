@@ -171,7 +171,8 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
                 requires_grad=False,
             )
             self.image_sentinel_lo = IMAGE_SENTINEL_BASE_ID
-            if not self.use_mega_moe:
+            mm = vllm_config.model_config.multimodal_config
+            if not self.use_mega_moe and not (mm and mm.language_model_only):
                 self.experts.router.bias_vl = self.gate.bias_vl
                 self.experts.router.image_sentinel_lo = self.image_sentinel_lo
         # Expose the MixtureOfExperts protocol fields expected by the V4.1

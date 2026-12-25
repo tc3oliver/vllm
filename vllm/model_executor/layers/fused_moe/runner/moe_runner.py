@@ -669,11 +669,24 @@ class MoERunner(MoERunnerInterface):
         elif self.routed_experts.quant_method.is_monolithic:
             # Monolithic kernels: pass router_logits to routed_experts
             router_logits = self.router.prepare_monolithic_logits(router_logits)
+            row_experts = None
+            if (
+                self.router.bias_vl is not None
+                and self.routed_experts.quant_method.accepts_row_experts
+            ):
+                # The kernel's own routing has no image bias: pick here.
+                _, row_experts = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=torch.int32,
+                    input_ids=input_ids,
+                )
             fused_out = self.routed_experts.forward_monolithic(
                 x=hidden_states,
                 router_logits=router_logits,
                 input_ids=input_ids,
                 x_scale=hidden_states_scale,
+                row_experts=row_experts,
             )
         else:
             assert hidden_states_scale is None
