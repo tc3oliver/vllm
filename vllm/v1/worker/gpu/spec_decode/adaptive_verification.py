@@ -546,7 +546,7 @@ class AdaptiveVerificationManager:
         self._single_req_full_verify = bool(
             self.num_speculative_steps > 0
             and max_single < len(verify_cost_ms)
-            and verify_cost_ms[max_single] <= verify_cost_ms[1] * 1.50
+            and verify_cost_ms[max_single] <= verify_cost_ms[1] * 2.0
         )
         logger.info(
             "Adaptive verification curves: single_req_full_verify=%s, "
