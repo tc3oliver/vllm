@@ -4,8 +4,8 @@
 routing weight, as a grouped GEMM. A unit is one pick group and 256 output
 rows. Each of the 8 waves takes 2 tiles of 16 rows over the whole K, so no
 partial sums cross waves. A CTA runs a contiguous range of units, so it loads a
-group's activations once and a unit's weights under the unit before. Output `y` bf16 [P, 5120], combined per token by
-`moe_small.build_combine`.
+group's activations once and a unit's weights under the unit before. Output `y`
+bf16 [P, 5120], combined per token by `moe_small.build_combine`.
 """
 
 import functools
@@ -26,6 +26,7 @@ from vllm.models.deepseek_v41.amd.mono.common.gfx942 import (
 )
 from vllm.models.deepseek_v41.amd.mono.common.ops import CM_NT, bf16_pair, fresh, rsrc
 from vllm.models.deepseek_v41.amd.mono.stages.dims import MOE_INTER
+from vllm.models.deepseek_v41.amd.mono.stages.moe import code_f32
 
 from .shapes import EXPERTS, GROUP_WORDS, HIDDEN
 
@@ -178,19 +179,18 @@ def build_moe_down(tp: int, experts: int = EXPERTS, inter: int | None = None):
                                 bx[b],
                                 fx.Vector.filled(4, 0.0, fx.Float32),
                             )
+                            # The factor 2^(code_h + 7 + code_w - 254) as
+                            # 2^(code_w - 127) and this one. The first product
+                            # is exact, so the FMA rounds once.
+                            sf = ((cw[b] + 7) << 23).bitcast(fx.Float32)
                             vals = []
                             for q in range_constexpr(4):
                                 # row 4 (lane / 16) + q's code of block b: byte
                                 # q * kc + b of the lane's 4 rows of codes
                                 i = q * kc + b
-                                cq = (_dword(scs[tw], i // 4) >> (8 * (i % 4))) & 0xFF
-                                # 2^(code_h + 7 + code_w - 254) as f32 bits, as
-                                # in moe_ug: the f32 exponent field is code_h +
-                                # code_w - 120, a normal f32 while code_h +
-                                # code_w lies in 121..374. Outside it the bits
-                                # wrap.
-                                f = ((cq + cw[b] - 120) << 23).bitcast(fx.Float32)
-                                vals.append(fx.Float32(fmath.fma(d[q], f, acc[q])))
+                                f = code_f32([_dword(scs[tw], i // 4)], i % 4)
+                                v = fmath.fma(d[q] * sf, f, acc[q])
+                                vals.append(fx.Float32(v))
                             acc = fx.Vector.from_elements(vals, fx.Float32)
                         acc = pin_acc(acc)
                         rocdl.sched_barrier(0)
